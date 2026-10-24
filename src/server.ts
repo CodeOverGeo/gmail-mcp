@@ -36,6 +36,33 @@ const threadId = z
 	.describe("Gmail thread ID, as returned by search_threads or find_awaiting_reply.");
 const labelNames = z.array(z.string().min(1).max(225)).max(20).default([]);
 
+/**
+ * Runs `fn` over `items`, at most FETCH_CONCURRENCY at once. Once Gmail rate-limits one
+ * request (after the client's own retries), it starts no more and keeps what it has, so a
+ * quota hit costs some results rather than the whole call. Results stay in input order.
+ */
+async function fetchUntilRateLimited<T, R>(
+	items: T[],
+	fn: (item: T) => Promise<R>,
+): Promise<{ results: Awaited<R>[]; skipped: number; rateLimit?: ToolError }> {
+	let rateLimit: ToolError | undefined;
+	// null marks an item skipped because of the rate limit.
+	const settled = await mapLimit(items, FETCH_CONCURRENCY, async (item): Promise<{ value: Awaited<R> } | null> => {
+		if (rateLimit) return null;
+		try {
+			return { value: await fn(item) };
+		} catch (error) {
+			if (error instanceof ToolError && error.code === "GMAIL_RATE_LIMITED") {
+				rateLimit = error;
+				return null;
+			}
+			throw error;
+		}
+	});
+	const results = settled.flatMap((r) => (r ? [r.value] : []));
+	return { results, skipped: items.length - results.length, rateLimit };
+}
+
 function ok(data: unknown): ToolResult {
 	return { content: [{ type: "text", text: JSON.stringify(data) }] };
 }
@@ -111,7 +138,7 @@ export function createServer(env: Env, options: ServerOptions = {}): McpServer {
 			inputSchema: z.object({
 				account,
 				query: z.string().max(2000).describe("Gmail search query, passed through unchanged."),
-				max_results: z.number().int().min(1).max(50).default(20),
+				max_results: z.number().int().min(1).max(50).default(10),
 				page_token: z.string().max(512).optional().describe("next_page_token from a previous call."),
 			}),
 			annotations: { readOnlyHint: true },
@@ -126,8 +153,8 @@ export function createServer(env: Env, options: ServerOptions = {}): McpServer {
 				const found = list.threads ?? [];
 				if (found.length === 0) return { threads: [], next_page_token: list.nextPageToken ?? null };
 
-				const [results, labels] = await Promise.all([
-					mapLimit(found, FETCH_CONCURRENCY, async (t) => {
+				const [fetched, labels] = await Promise.all([
+					fetchUntilRateLimited(found, async (t) => {
 						const thread = await getThread(gmail, t.id, { format: "metadata", metadataHeaders: ["From", "Subject", "Date"] });
 						// Gmail's own snippet is built from raw text, hidden elements included (SPEC §10),
 						// so the snippet comes from the sanitized body of the latest message instead.
@@ -138,10 +165,11 @@ export function createServer(env: Env, options: ServerOptions = {}): McpServer {
 					}),
 					getLabels(gmail, env, alias),
 				]);
+				if (fetched.rateLimit && fetched.results.length === 0) throw fetched.rateLimit;
 				const labelName = new Map(labels.map((l) => [l.id, l.type === "user" ? l.name : l.id]));
 
 				return {
-					threads: results.map(({ thread, snippet }) => {
+					threads: fetched.results.map(({ thread, snippet }) => {
 						const messages = thread.messages ?? [];
 						const last = messages.at(-1);
 						const labelIds = new Set(messages.flatMap((m) => m.labelIds ?? []));
@@ -156,6 +184,12 @@ export function createServer(env: Env, options: ServerOptions = {}): McpServer {
 						};
 					}),
 					next_page_token: list.nextPageToken ?? null,
+					...(fetched.rateLimit
+						? {
+								partial: true,
+								note: `Gmail's rate limit for this inbox was reached, so ${fetched.skipped} of ${found.length} results were skipped. Try again in a minute for the rest.`,
+							}
+						: {}),
 				};
 			}),
 	);
@@ -231,10 +265,32 @@ export function createServer(env: Env, options: ServerOptions = {}): McpServer {
 					q: awaitingReplyQuery(days),
 					maxResults: AWAITING_REPLY_CANDIDATES,
 				});
-				const threads = await mapLimit(list.threads ?? [], FETCH_CONCURRENCY, (t) =>
-					getThread(gmail, t.id, { format: "metadata", metadataHeaders: [...METADATA_HEADERS] }),
-				);
-				return filterAwaitingReply(threads, accounts[alias], max_results);
+				// Gmail lists threads newest first: check them a batch at a time and stop as soon
+				// as enough need a reply, instead of spending quota on all candidates.
+				const candidates = list.threads ?? [];
+				const fetched: GmailThread[] = [];
+				let rateLimit: ToolError | undefined;
+				for (let i = 0; i < candidates.length; i += FETCH_CONCURRENCY) {
+					const batch = await fetchUntilRateLimited(candidates.slice(i, i + FETCH_CONCURRENCY), (t) =>
+						getThread(gmail, t.id, { format: "metadata", metadataHeaders: [...METADATA_HEADERS] }),
+					);
+					fetched.push(...batch.results);
+					if (batch.rateLimit) {
+						rateLimit = batch.rateLimit;
+						break;
+					}
+					if (filterAwaitingReply(fetched, accounts[alias], max_results).length >= max_results) break;
+				}
+				if (rateLimit && fetched.length === 0) throw rateLimit;
+
+				const threads = filterAwaitingReply(fetched, accounts[alias], max_results);
+				return rateLimit
+					? {
+							threads,
+							partial: true,
+							note: "Gmail's rate limit for this inbox was reached before every recent thread was checked, so this list may be incomplete. Try again in a minute.",
+						}
+					: { threads };
 			}),
 	);
 

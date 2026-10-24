@@ -104,10 +104,11 @@ Every tool takes `account: "personal" | "professional"` (required, zod enum). No
 ### `list_accounts()`
 Returns `[{ alias, email, status: "ok" | "needs_relink" | "not_linked", link_url }]`.
 
-### `search_threads(account, query, max_results = 20, page_token?)`
+### `search_threads(account, query, max_results = 10, page_token?)`
 - `query`: Gmail search syntax, passed through unchanged.
 - `max_results`: 1–50.
-- Returns `{ threads: [{ thread_id, from, subject, date, snippet, unread, labels }], next_page_token }`.
+- Returns `{ threads: [{ thread_id, from, subject, date, snippet, unread, labels }], next_page_token }`, plus `partial` and `note` when a rate limit cut the results short (§9).
+- The default is 10 because each result costs about 100 quota units (see Quota below).
 - Snippets are sanitized (§10). They are built from the latest message's sanitized body (about 200 characters), not taken from Gmail's `snippet` field: Gmail builds that from raw text, so it includes hidden elements.
 
 ### `get_thread(account, thread_id, max_chars_per_message = 8000)`
@@ -119,7 +120,7 @@ Returns `[{ alias, email, status: "ok" | "needs_relink" | "not_linked", link_url
 - `days`: 1–60.
 - Steps:
   1. Search `in:inbox newer_than:{days}d -category:promotions -category:social -category:updates -category:forums`.
-  2. Fetch threads with `format=metadata`, using these `metadataHeaders`: `From, Subject, Date, List-Unsubscribe, List-Id, Precedence, Auto-Submitted`. Use batched or parallel requests with concurrency ≤ 10.
+  2. Fetch threads with `format=metadata`, using these `metadataHeaders`: `From, Subject, Date, List-Unsubscribe, List-Id, Precedence, Auto-Submitted`. Take up to 100 candidates newest first and fetch them in batches of 10, stopping after the first batch that brings the kept count to `max_results`.
   3. Look at the **last message** of each thread. **Exclude** it if any of these is true:
      - its sender is the account's own email, or it carries the `SENT` label
      - the sender matches `/(no-?reply|do-?not-?reply|notifications?|mailer-daemon|postmaster)@/i`
@@ -127,7 +128,7 @@ Returns `[{ alias, email, status: "ok" | "needs_relink" | "not_linked", link_url
      - `Precedence` is `bulk`, `list`, or `junk`
      - `Auto-Submitted` is present and not `no`
   4. Sort newest first and cap at `max_results`.
-- Returns `[{ thread_id, from, subject, last_message_date, message_count, unread }]`. **Metadata only, no bodies.** Claude decides which threads actually need a reply and calls `get_thread` for those.
+- Returns `{ threads: [{ thread_id, from, subject, last_message_date, message_count, unread }] }`, plus `partial` and `note` when a rate limit stopped it early (§9). **Metadata only, no bodies.** Claude decides which threads actually need a reply and calls `get_thread` for those.
 
 ### `create_draft(account, body, reply_to_thread_id?, to?, cc?, subject?)`
 - **Reply** (`reply_to_thread_id` set):
@@ -182,11 +183,15 @@ Tool errors return a structured MCP error result:
 |---|---|
 | `ACCOUNT_NOT_LINKED` | No token stored for the alias. Include `relink_url`. |
 | `ACCOUNT_NEEDS_RELINK` | Refresh returned `invalid_grant`. Include `relink_url`. |
-| `GMAIL_RATE_LIMITED` | Gmail returned 429, or a 403 rate-limit error, after one retry with backoff |
+| `GMAIL_RATE_LIMITED` | Gmail returned 429, or a 403 rate-limit error, after two retries with truncated exponential backoff: about 1s then 4s, each plus up to 1s of random jitter. A `Retry-After` of up to 20s is honoured instead. |
 | `NOT_FOUND` | Unknown thread or message ID |
 | `INVALID_INPUT` | Validation failures, including an unknown label |
 | `LABEL_NOT_ALLOWED` | A forbidden label operation (§7) |
 | `UPSTREAM_ERROR` | Any other Gmail or Google failure. The message is generic, never the raw body. |
+
+**Partial results:** `search_threads` and `find_awaiting_reply` fetch many threads. If Gmail still rate-limits one after the retries, they start no more fetches and return what they have with `partial: true` and a `note`, instead of failing. They return `GMAIL_RATE_LIMITED` only when nothing could be fetched.
+
+**Quota:** projects created after 1 May 2026 get 6,000 quota units per minute per account. Costs: `threads.list` 10, `threads.get` 40 (120 with `format=full`), `messages.get` 60 with `format=full`, `drafts.create` 10, `threads.modify` 10, `labels.list` 1. The server is stateless and can't pace across separate tool calls, so each call is kept cheap instead.
 
 **Degraded mode:** each tool call touches one account, so a broken account never blocks the other. When the user doesn't name an inbox, Claude calls each account separately and reports the broken one with its relink link.
 

@@ -42,7 +42,7 @@ let logs: LogEntry[];
 let sleep: ReturnType<typeof vi.fn<(ms: number) => Promise<void>>>;
 
 function client(alias = "personal", tool = "test_tool") {
-	return new GmailClient(env, alias, { tool, sleep, log: (entry) => logs.push(entry) });
+	return new GmailClient(env, alias, { tool, sleep, random: () => 0.5, log: (entry) => logs.push(entry) });
 }
 
 async function link(alias = "personal") {
@@ -244,12 +244,13 @@ describe("requests", () => {
 		expect(calls.gmail).toHaveLength(0);
 	});
 
-	it("retries once after a 429 and succeeds", async () => {
+	it("retries after a 429 and succeeds", async () => {
 		let n = 0;
 		mockGoogle({ token: okToken, gmail: () => (++n === 1 ? gmailError(429)() : okGmail(new Request(GMAIL))) });
 
 		await expect(client().get("labels")).resolves.toEqual({ labels: [] });
 		expect(sleep).toHaveBeenCalledOnce();
+		expect(sleep).toHaveBeenCalledWith(1500);
 	});
 
 	it("honours a short Retry-After", async () => {
@@ -262,16 +263,55 @@ describe("requests", () => {
 		expect(sleep).toHaveBeenCalledWith(3000);
 	});
 
-	it("reports GMAIL_RATE_LIMITED after one retry", async () => {
+	it("backs off about 1s then 4s with jitter, then reports GMAIL_RATE_LIMITED", async () => {
 		const calls = mockGoogle({ token: okToken, gmail: gmailError(429) });
 		expect((await errorOf(client().get("labels"))).code).toBe("GMAIL_RATE_LIMITED");
-		expect(calls.gmail).toHaveLength(2);
+		expect(calls.gmail).toHaveLength(3);
+		expect(sleep.mock.calls.map(([ms]) => ms)).toEqual([1500, 4500]);
+	});
+
+	it("succeeds on the second retry", async () => {
+		let n = 0;
+		mockGoogle({ token: okToken, gmail: () => (++n <= 2 ? gmailError(429)() : okGmail(new Request(GMAIL))) });
+		await expect(client().get("labels")).resolves.toEqual({ labels: [] });
+		expect(sleep).toHaveBeenCalledTimes(2);
+	});
+
+	it("uses up to a second of random jitter by default", async () => {
+		mockGoogle({ token: okToken, gmail: gmailError(429) });
+		const delays: number[] = [];
+		const plain = new GmailClient(env, "personal", { tool: "t", log: () => {}, sleep: async (ms) => void delays.push(ms) });
+		await errorOf(plain.get("labels"));
+		expect(delays[0]).toBeGreaterThanOrEqual(1000);
+		expect(delays[0]).toBeLessThan(2000);
+		expect(delays[1]).toBeGreaterThanOrEqual(4000);
+		expect(delays[1]).toBeLessThan(5000);
+	});
+
+	it("honours Retry-After up to 20 seconds", async () => {
+		let n = 0;
+		mockGoogle({
+			token: okToken,
+			gmail: () => (++n === 1 ? new Response("", { status: 429, headers: { "Retry-After": "20" } }) : okGmail(new Request(GMAIL))),
+		});
+		await client().get("labels");
+		expect(sleep).toHaveBeenCalledWith(20_000);
+	});
+
+	it("falls back to backoff when Retry-After is too long", async () => {
+		let n = 0;
+		mockGoogle({
+			token: okToken,
+			gmail: () => (++n === 1 ? new Response("", { status: 429, headers: { "Retry-After": "60" } }) : okGmail(new Request(GMAIL))),
+		});
+		await client().get("labels");
+		expect(sleep).toHaveBeenCalledWith(1500);
 	});
 
 	it.each(["rateLimitExceeded", "userRateLimitExceeded"])("treats a 403 %s as a rate limit", async (reason) => {
 		const calls = mockGoogle({ token: okToken, gmail: gmailError(403, reason) });
 		expect((await errorOf(client().get("labels"))).code).toBe("GMAIL_RATE_LIMITED");
-		expect(calls.gmail).toHaveLength(2);
+		expect(calls.gmail).toHaveLength(3);
 	});
 
 	it("marks the account needs_relink on insufficient permissions", async () => {
@@ -323,6 +363,7 @@ describe("logging", () => {
 		await errorOf(client().get("threads", { q: "from:silva secret" }));
 
 		expect(logs.map((l) => [l.status, l.error_code])).toEqual([
+			[429, null],
 			[429, null],
 			[429, "GMAIL_RATE_LIMITED"],
 		]);

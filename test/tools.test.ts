@@ -202,6 +202,25 @@ describe("search_threads", () => {
 		expect((await call("search_threads", { account: "personal", query: "empty" })).data.threads[0].snippet).toBe("");
 	});
 
+	it("asks Gmail for 10 results by default", async () => {
+		await call("search_threads", { account: "personal", query: "x" });
+		expect(gmail.requests.find((r) => r.path === "threads")!.params.get("maxResults")).toBe("10");
+	});
+
+	it("returns the results it could fetch, marked partial, when Gmail rate-limits", async () => {
+		gmail.listResults.set("several", { threads: ["t1", "t5", "t6"].map((id) => ({ id, snippet: "" })) });
+		gmail.threads.set("t5", [message("t5", { id: "m5", headers: { From: silva, Subject: "Five" }, text: "five" })]);
+		gmail.threads.set("t6", [message("t6", { id: "m6", headers: { From: silva, Subject: "Six" }, text: "six" })]);
+		gmail.rateLimitedThreads.add("t5");
+
+		const result = await call("search_threads", { account: "personal", query: "several" });
+
+		expect(result.isError).toBe(false);
+		expect(result.data.threads.map((t: { thread_id: string }) => t.thread_id)).toEqual(["t1", "t6"]);
+		expect(result.data.partial).toBe(true);
+		expect(result.data.note).toMatch(/1 of 3/);
+	});
+
 	it("forwards the page token", async () => {
 		await call("search_threads", { account: "personal", query: "x", page_token: "page-2" });
 		expect(gmail.requests.find((r) => r.path === "threads")!.params.get("pageToken")).toBe("page-2");
@@ -328,16 +347,18 @@ describe("find_awaiting_reply", () => {
 
 		const result = await call("find_awaiting_reply", { account: "personal", days: 7 });
 
-		expect(result.data).toEqual([
-			{
-				thread_id: "t1",
-				from: silva,
-				subject: "Results",
-				last_message_date: new Date(3000).toISOString(),
-				message_count: 1,
-				unread: false,
-			},
-		]);
+		expect(result.data).toEqual({
+			threads: [
+				{
+					thread_id: "t1",
+					from: silva,
+					subject: "Results",
+					last_message_date: new Date(3000).toISOString(),
+					message_count: 1,
+					unread: false,
+				},
+			],
+		});
 		const gets = gmail.requests.filter((r) => r.path.startsWith("threads/"));
 		expect(gets).toHaveLength(3);
 		for (const get of gets) {
@@ -362,9 +383,62 @@ describe("find_awaiting_reply", () => {
 
 		const result = await call("find_awaiting_reply", { account: "personal", days: 7, max_results: 5 });
 
-		expect(result.data).toHaveLength(5);
+		expect(result.data.threads).toHaveLength(5);
 		expect(gmail.peakInFlight).toBeLessThanOrEqual(10);
 		expect(gmail.peakInFlight).toBeGreaterThan(1);
+	});
+
+	it("stops fetching once it has enough threads", async () => {
+		const ids = Array.from({ length: 30 }, (_, i) => `t${i}`);
+		gmail.listResults.set(query, { threads: ids.map((id) => ({ id, snippet: "" })) });
+		for (const id of ids) gmail.threads.set(id, [message(id, { id: `m-${id}`, headers: { From: silva } })]);
+
+		await call("find_awaiting_reply", { account: "personal", days: 7, max_results: 5 });
+
+		expect(gmail.requests.filter((r) => r.path.startsWith("threads/"))).toHaveLength(10);
+	});
+
+	it("keeps fetching batches until it has enough", async () => {
+		const ids = Array.from({ length: 30 }, (_, i) => `t${i}`);
+		gmail.listResults.set(query, { threads: ids.map((id) => ({ id, snippet: "" })) });
+		ids.forEach((id, i) => {
+			const from = i < 10 ? "Bank <noreply@bank.example>" : silva;
+			gmail.threads.set(id, [message(id, { id: `m-${id}`, headers: { From: from }, internalDate: String(1000 - i) })]);
+		});
+
+		const result = await call("find_awaiting_reply", { account: "personal", days: 7, max_results: 5 });
+
+		expect(gmail.requests.filter((r) => r.path.startsWith("threads/"))).toHaveLength(20);
+		expect(result.data.threads.map((t: { thread_id: string }) => t.thread_id)).toEqual(["t10", "t11", "t12", "t13", "t14"]);
+	});
+
+	it("returns what it found, marked partial, when Gmail rate-limits partway", async () => {
+		const ids = Array.from({ length: 30 }, (_, i) => `t${i}`);
+		gmail.listResults.set(query, { threads: ids.map((id) => ({ id, snippet: "" })) });
+		ids.forEach((id, i) => {
+			const from = i < 10 && i !== 3 ? "Bank <noreply@bank.example>" : silva;
+			gmail.threads.set(id, [message(id, { id: `m-${id}`, headers: { From: from } })]);
+		});
+		gmail.rateLimitedThreads.add("t7");
+
+		const result = await call("find_awaiting_reply", { account: "personal", days: 7, max_results: 5 });
+
+		expect(result.isError).toBe(false);
+		expect(result.data.threads.map((t: { thread_id: string }) => t.thread_id)).toEqual(["t3"]);
+		expect(result.data.partial).toBe(true);
+		expect(result.data.note).toMatch(/rate limit/i);
+		expect(gmail.requests.some((r) => r.path === "threads/t10")).toBe(false);
+	});
+
+	it("reports GMAIL_RATE_LIMITED when nothing could be fetched", async () => {
+		gmail.listResults.set(query, { threads: [{ id: "t1", snippet: "" }] });
+		gmail.threads.set("t1", [message("t1", { id: "a", headers: { From: silva } })]);
+		gmail.rateLimitedThreads.add("t1");
+
+		const result = await call("find_awaiting_reply", { account: "personal", days: 7 });
+
+		expect(result.isError).toBe(true);
+		expect(result.data.code).toBe("GMAIL_RATE_LIMITED");
 	});
 
 	it("defaults to 14 days", async () => {

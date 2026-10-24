@@ -62,6 +62,8 @@ export function installFakeGmail() {
 		inFlight: 0,
 		peakInFlight: 0,
 		threadGetDelayMs: 0,
+		/** Thread IDs whose threads.get answers 429, as Gmail does when the per-user quota runs out. */
+		rateLimitedThreads: new Set<string>(),
 	};
 
 	const json = (body: unknown, status = 200) => Response.json(body, { status });
@@ -93,6 +95,9 @@ export function installFakeGmail() {
 			state.peakInFlight = Math.max(state.peakInFlight, state.inFlight);
 			try {
 				if (state.threadGetDelayMs) await new Promise((r) => setTimeout(r, state.threadGetDelayMs));
+				if (state.rateLimitedThreads.has(threadGet[1])) {
+					return json({ error: { code: 429, message: "Quota exceeded", errors: [{ reason: "rateLimitExceeded" }] } }, 429);
+				}
 				const messages = state.threads.get(threadGet[1]);
 				return messages ? json({ id: threadGet[1], messages }) : notFound();
 			} finally {

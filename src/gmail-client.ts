@@ -2,7 +2,7 @@
  * Gmail REST client for one account (SPEC §6, §9, §11).
  *
  * Handles access tokens (encrypted KV cache, refresh, relink marking),
- * one retry on rate limits, and mapping failures to ToolError codes.
+ * up to two jittered retries on rate limits, and mapping failures to ToolError codes.
  * It refuses every send endpoint, so no code path can send mail.
  */
 import { decryptJson, type EncryptedRecord, encryptJson, importKey } from "./crypto";
@@ -13,8 +13,13 @@ import { GOOGLE_TOKEN_URL } from "./utils";
 const GMAIL_BASE = "https://gmail.googleapis.com/gmail/v1/users/me/";
 const EXPIRY_MARGIN_MS = 60_000;
 const KV_MIN_TTL_SECONDS = 60;
-const DEFAULT_BACKOFF_MS = 1000;
-const MAX_RETRY_AFTER_MS = 10_000;
+// Truncated exponential backoff on rate limits: about 1s, then 4s, each plus up
+// to 1s of jitter so parallel requests don't retry in lockstep.
+const RATE_LIMIT_RETRIES = 2;
+const BACKOFF_BASE_MS = 1000;
+const BACKOFF_FACTOR = 4;
+const MAX_JITTER_MS = 1000;
+const MAX_RETRY_AFTER_MS = 20_000;
 const RATE_LIMIT_REASONS = new Set(["rateLimitExceeded", "userRateLimitExceeded"]);
 
 type ClientEnv = Pick<
@@ -36,6 +41,8 @@ export type GmailClientOptions = {
 	/** Tool name, for logs. */
 	tool: string;
 	sleep?: (ms: number) => Promise<void>;
+	/** Source of backoff jitter, in [0, 1). */
+	random?: () => number;
 	log?: (entry: LogEntry) => void;
 };
 
@@ -61,15 +68,16 @@ async function errorReasons(response: Response): Promise<string[]> {
 	}
 }
 
-function retryDelay(response: Response): number {
+/** Google's Retry-After when it's short enough to wait for, otherwise jittered exponential backoff. */
+function retryDelay(response: Response, retry: number, random: () => number): number {
 	const seconds = Number(response.headers.get("Retry-After"));
-	return Number.isFinite(seconds) && seconds > 0 && seconds * 1000 <= MAX_RETRY_AFTER_MS
-		? seconds * 1000
-		: DEFAULT_BACKOFF_MS;
+	if (Number.isFinite(seconds) && seconds > 0 && seconds * 1000 <= MAX_RETRY_AFTER_MS) return seconds * 1000;
+	return BACKOFF_BASE_MS * BACKOFF_FACTOR ** retry + Math.floor(random() * MAX_JITTER_MS);
 }
 
 export class GmailClient {
 	private readonly sleep: (ms: number) => Promise<void>;
+	private readonly random: () => number;
 	private readonly log: (entry: LogEntry) => void;
 	private keyPromise?: Promise<CryptoKey>;
 
@@ -79,6 +87,7 @@ export class GmailClient {
 		private readonly options: GmailClientOptions,
 	) {
 		this.sleep = options.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
+		this.random = options.random ?? Math.random;
 		this.log = options.log ?? ((entry) => console.log(JSON.stringify(entry)));
 	}
 
@@ -203,7 +212,7 @@ export class GmailClient {
 		let token = await this.cachedAccessToken();
 		let fromCache = token !== null;
 		token ??= await this.refreshAccessToken();
-		let rateLimitRetried = false;
+		let rateLimitRetries = 0;
 
 		for (;;) {
 			const started = Date.now();
@@ -239,10 +248,10 @@ export class GmailClient {
 
 			const reasons = response.status === 403 ? await errorReasons(response) : [];
 			const rateLimited = response.status === 429 || reasons.some((r) => RATE_LIMIT_REASONS.has(r));
-			if (rateLimited && !rateLimitRetried) {
+			if (rateLimited && rateLimitRetries < RATE_LIMIT_RETRIES) {
 				this.record(response.status, started, null);
-				rateLimitRetried = true;
-				await this.sleep(retryDelay(response));
+				await this.sleep(retryDelay(response, rateLimitRetries, this.random));
+				rateLimitRetries++;
 				continue;
 			}
 
