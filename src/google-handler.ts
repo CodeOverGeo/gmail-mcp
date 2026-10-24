@@ -1,6 +1,7 @@
 import type { AuthRequest, OAuthHelpers } from "@cloudflare/workers-oauth-provider";
 import { Hono } from "hono";
 import { verifiedIdentity } from "./id-token";
+import { LinkHandler } from "./link";
 import { forbiddenResponse, isAllowedLogin } from "./login";
 import {
 	fetchUpstreamAuthToken,
@@ -22,6 +23,9 @@ import {
 } from "./workers-oauth-utils";
 
 const app = new Hono<{ Bindings: Env & { OAUTH_PROVIDER: OAuthHelpers } }>();
+
+// Per-inbox Gmail linking (SPEC §5.2), separate from the login flow below.
+app.route("/link", LinkHandler);
 
 app.get("/authorize", async (c) => {
 	const oauthReqInfo = await c.env.OAUTH_PROVIDER.parseAuthRequest(c.req.raw);
