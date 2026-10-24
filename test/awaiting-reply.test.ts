@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+	automatedHint,
 	awaitingReplyQuery,
 	exclusionReason,
 	filterAwaitingReply,
@@ -56,9 +57,31 @@ describe("exclusionReason", () => {
 		"MAILER-DAEMON@googlemail.com",
 		"postmaster@example.com",
 		"Bank <NoReply@bank.example>",
+		"alerts@bank.example",
+		"alert@bank.example",
+		"receipts@shop.example",
+		"Carvana Receipts <notify@carvanareceipt.bridgecrest.com>",
+		"Ancestry <Updates@updates.ancestry.com>",
+		"update@app.example",
+		"account@service.example",
+		"accounts@google.com",
+		"security@service.example",
+		"news@paper.example",
+		"newsletter@paper.example",
+		"newsletters@paper.example",
+		"marketing@shop.example",
+		"mailer@service.example",
+		"bounces@service.example",
 	])("excludes automated sender %s", (from) => {
 		expect(exclusionReason(message({ ...human, From: from }), OWN)).toBe("automated_sender");
 	});
+
+	it.each(["hello@duolingo.com", "info@clinic.example", "team@startup.example", "support@vendor.example", "jane@example.com"])(
+		"keeps %s, which people do write from",
+		(from) => {
+			expect(exclusionReason(message({ ...human, From: from }), OWN)).toBeNull();
+		},
+	);
 
 	it("matches automated senders on the address, not the display name", () => {
 		expect(exclusionReason(message({ ...human, From: '"noreply@x.example" <ana@friend.example>' }), OWN)).toBeNull();
@@ -83,6 +106,30 @@ describe("exclusionReason", () => {
 
 	it("keeps Auto-Submitted: no", () => {
 		expect(exclusionReason(message({ ...human, "Auto-Submitted": "No" }), OWN)).toBeNull();
+	});
+});
+
+describe("automatedHint", () => {
+	it("flags mail carrying a Feedback-ID header", () => {
+		expect(automatedHint(message({ ...human, "Feedback-ID": "1.us-west-2.abc:AmazonSES" }))).toMatch(/bulk-mail service/);
+	});
+
+	it.each([
+		"<bounces+12345-abcd-alex.personal=example.com@em.duolingo.com>",
+		"<0101019a16b19bb83-3c94718b@us-west-2.amazonses.com>",
+		"<bounce-mc.us5_123.456-alex.personal=example.com@mail123.mcsv.net>",
+		"<abc123@sendgrid.net>",
+		"<msprvs1=abc=bounces-123@mailgun.example>",
+	])("flags a bulk-mail bounce address in Return-Path: %s", (returnPath) => {
+		expect(automatedHint(message({ ...human, "Return-Path": returnPath }))).toMatch(/bulk-mail service/);
+	});
+
+	it.each(["<silva@clinic.example>", "silva@clinic.example", "<>"])("does not flag a person's Return-Path %s", (returnPath) => {
+		expect(automatedHint(message({ ...human, "Return-Path": returnPath }))).toBeNull();
+	});
+
+	it("does not flag mail with neither signal", () => {
+		expect(automatedHint(message(human))).toBeNull();
 	});
 });
 
@@ -117,6 +164,7 @@ describe("filterAwaitingReply", () => {
 				last_message_date: new Date(3000).toISOString(),
 				message_count: 2,
 				unread: true,
+				likely_automated: false,
 			},
 			{
 				thread_id: "mid",
@@ -125,8 +173,31 @@ describe("filterAwaitingReply", () => {
 				last_message_date: new Date(2500).toISOString(),
 				message_count: 1,
 				unread: false,
+				likely_automated: false,
 			},
 		]);
+	});
+
+	it("keeps flagged threads but lists them after people's, with the reason", () => {
+		const threads = [
+			thread("bulk-new", [message({ ...human, "Feedback-ID": "x:AmazonSES" }, { internalDate: "9000" })]),
+			thread("person-old", [message(human, { internalDate: "1000" })]),
+			thread("person-new", [message(human, { internalDate: "2000" })]),
+		];
+
+		const result = filterAwaitingReply(threads, OWN, 25);
+
+		expect(result.map((t) => t.thread_id)).toEqual(["person-new", "person-old", "bulk-new"]);
+		expect(result[2]).toMatchObject({ likely_automated: true, automated_reason: expect.stringMatching(/bulk-mail service/) });
+		expect(result[0]).not.toHaveProperty("automated_reason");
+	});
+
+	it("drops flagged threads first when capping", () => {
+		const threads = [
+			thread("bulk", [message({ ...human, "Feedback-ID": "x" }, { internalDate: "9000" })]),
+			thread("person", [message(human, { internalDate: "1000" })]),
+		];
+		expect(filterAwaitingReply(threads, OWN, 1).map((t) => t.thread_id)).toEqual(["person"]);
 	});
 
 	it("skips threads with no messages", () => {

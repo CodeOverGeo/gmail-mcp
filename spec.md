@@ -120,15 +120,16 @@ Returns `[{ alias, email, status: "ok" | "needs_relink" | "not_linked", link_url
 - `days`: 1–60.
 - Steps:
   1. Search `in:inbox newer_than:{days}d -category:promotions -category:social -category:updates -category:forums`.
-  2. Fetch threads with `format=metadata`, using these `metadataHeaders`: `From, Subject, Date, List-Unsubscribe, List-Id, Precedence, Auto-Submitted`. Take up to 100 candidates newest first and fetch them in batches of 10, stopping after the first batch that brings the kept count to `max_results`.
+  2. Fetch threads with `format=metadata`, using these `metadataHeaders`: `From, Subject, Date, List-Unsubscribe, List-Id, Precedence, Auto-Submitted, Feedback-ID, Return-Path`. Take up to 100 candidates newest first and fetch them in batches of 10, stopping after the first batch that brings the kept count to `max_results`.
   3. Look at the **last message** of each thread. **Exclude** it if any of these is true:
      - its sender is the account's own email, or it carries the `SENT` label
-     - the sender matches `/(no-?reply|do-?not-?reply|notifications?|mailer-daemon|postmaster)@/i`
+     - the sender's local part is, or ends in a `.`, `_`, `+` or `-` segment that is, one of: `noreply`, `no-reply`, `donotreply`, `do-not-reply`, `notification(s)`, `notify`, `mailer-daemon`, `postmaster`, `alert(s)`, `receipt(s)`, `update(s)`, `account(s)`, `security`, `news`, `newsletter(s)`, `marketing`, `mailer`, `bounce(s)`. `hello`, `info`, `team` and `support` are deliberately not excluded, because people and small offices write from them.
      - it has a `List-Unsubscribe` or `List-Id` header
      - `Precedence` is `bulk`, `list`, or `junk`
      - `Auto-Submitted` is present and not `no`
-  4. Sort newest first and cap at `max_results`.
-- Returns `{ threads: [{ thread_id, from, subject, last_message_date, message_count, unread }] }`, plus `partial` and `note` when a rate limit stopped it early (§9). **Metadata only, no bodies.** Claude decides which threads actually need a reply and calls `get_thread` for those.
+  4. Flag (don't exclude) threads whose last message has a `Feedback-ID` header, or a `Return-Path` that is a bulk-mail bounce address (VERP `=`, `bounce`, or Amazon SES, SendGrid, Mailgun, Mailchimp, Mandrill, SparkPost, Postmark). These are often receipts and login alerts, but recruiters and patient portals use the same services.
+  5. Sort people's threads first and flagged ones after, newest first within each, and cap at `max_results`. The early stop counts all kept threads, so flagged threads are only ordered among the threads checked.
+- Returns `{ threads: [{ thread_id, from, subject, last_message_date, message_count, unread, likely_automated, automated_reason? }] }`, plus `partial` and `note` when a rate limit stopped it early (§9). **Metadata only, no bodies.** Claude decides which threads actually need a reply and calls `get_thread` for those.
 
 ### `create_draft(account, body, reply_to_thread_id?, to?, cc?, subject?)`
 - **Reply** (`reply_to_thread_id` set):

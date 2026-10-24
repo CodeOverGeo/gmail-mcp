@@ -356,6 +356,7 @@ describe("find_awaiting_reply", () => {
 					last_message_date: new Date(3000).toISOString(),
 					message_count: 1,
 					unread: false,
+					likely_automated: false,
 				},
 			],
 		});
@@ -371,6 +372,8 @@ describe("find_awaiting_reply", () => {
 				"List-Id",
 				"Precedence",
 				"Auto-Submitted",
+				"Feedback-ID",
+				"Return-Path",
 			]);
 		}
 	});
@@ -439,6 +442,28 @@ describe("find_awaiting_reply", () => {
 
 		expect(result.isError).toBe(true);
 		expect(result.data.code).toBe("GMAIL_RATE_LIMITED");
+	});
+
+	it("flags mail from bulk-mail services and lists it after people's", async () => {
+		gmail.listResults.set(query, { threads: ["login", "doctor"].map((id) => ({ id, snippet: "" })) });
+		gmail.threads.set("login", [
+			message("login", {
+				id: "l1",
+				headers: { From: '"Disney+" <disneyplus@trx.mail2.disneyplus.com>', Subject: "We noticed a new login", "Feedback-ID": "1.us-west-2.x:AmazonSES" },
+				internalDate: "9000",
+			}),
+		]);
+		gmail.threads.set("doctor", [message("doctor", { id: "d1", headers: { From: silva, Subject: "Results" }, internalDate: "1000" })]);
+
+		const result = await call("find_awaiting_reply", { account: "personal", days: 7 });
+
+		expect(result.data.threads.map((t: { thread_id: string }) => t.thread_id)).toEqual(["doctor", "login"]);
+		expect(result.data.threads[1]).toMatchObject({ likely_automated: true, automated_reason: expect.any(String) });
+	});
+
+	it("says in its description that flagged threads are kept", async () => {
+		const { tools } = await client.listTools();
+		expect(tools.find((t) => t.name === "find_awaiting_reply")!.description).toMatch(/likely_automated/);
 	});
 
 	it("defaults to 14 days", async () => {

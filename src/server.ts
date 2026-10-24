@@ -251,7 +251,7 @@ export function createServer(env: Env, options: ServerOptions = {}): McpServer {
 		"find_awaiting_reply",
 		{
 			title: "Find emails awaiting a reply",
-			description: `Finds recent inbox threads where someone else wrote last, skipping newsletters, automated senders and the user's own messages. Returns metadata only, newest first; decide which truly need a reply and use get_thread to read them. ${ONE_ACCOUNT} ${UNTRUSTED}`,
+			description: `Finds recent inbox threads where someone else wrote last, skipping newsletters, automated senders and the user's own messages. Returns metadata only: threads from people first, newest first, then threads marked likely_automated (sent through a bulk-mail service, e.g. receipts and login alerts, but also some recruiters and patient portals), with automated_reason. Decide which truly need a reply and use get_thread to read them. ${ONE_ACCOUNT} ${UNTRUSTED}`,
 			inputSchema: z.object({
 				account,
 				days: z.number().int().min(1).max(60).default(14).describe("How far back to look."),
