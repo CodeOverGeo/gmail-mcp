@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: Typecheck and test
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+
+      - run: npm ci
+
+      # worker-configuration.d.ts must match wrangler.jsonc; regenerate and fail on drift.
+      - name: Check generated env types are current
+        run: |
+          npm run cf-typegen
+          git diff --exit-code worker-configuration.d.ts
+
+      - name: Typecheck
+        run: npm run type-check
+
+      # Runs in the Workers runtime via @cloudflare/vitest-plugin. Secrets are
+      # test stand-ins from vitest.config.mts; no real credentials are needed.
+      - name: Test
+        run: npm test
