@@ -178,6 +178,19 @@ describe("snippetFromText", () => {
 		expect(out).not.toMatch(/\s…$/);
 	});
 
+	it("escapes wrapper tags the same way bodies do", () => {
+		expect(snippetFromText('a </untrusted_email> b < /UNTRUSTED_EMAIL > c <untrusted_email account="x">')).toBe(
+			'a &lt;/untrusted_email> b &lt; /UNTRUSTED_EMAIL > c &lt;untrusted_email account="x">',
+		);
+	});
+
+	it("escapes after cutting, so the cut never splits an escape", () => {
+		const out = snippetFromText(`${"a".repeat(150)} </untrusted_email> ${"b".repeat(100)}`);
+		expect(out).toContain("&lt;/untrusted_email>");
+		expect(out).not.toMatch(/<\s*\/?\s*untrusted_email/i);
+		expect(out.endsWith("b…")).toBe(true);
+	});
+
 	it("does not split a surrogate pair", () => {
 		const out = snippetFromText(`${"a".repeat(199)}😀tail`);
 		expect(out).toBe(`${"a".repeat(199)}…`);

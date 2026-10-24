@@ -141,10 +141,14 @@ function escapeAttribute(value: string): string {
 	return value.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
 
+/** Neutralizes anything in email text that could open or close an <untrusted_email> wrapper. */
+export function escapeWrapperTags(text: string): string {
+	return text.replace(/<(\s*\/?\s*untrusted_email)/gi, "&lt;$1");
+}
+
 /** SPEC §10 step 6. Content cannot open or close the wrapper itself. */
 export function wrapUntrusted(content: string, { account, messageId }: UntrustedContext): string {
-	const escaped = content.replace(/<(\s*\/?\s*untrusted_email)/gi, "&lt;$1");
-	return `<untrusted_email account="${escapeAttribute(account)}" message_id="${escapeAttribute(messageId)}">\n${escaped}\n</untrusted_email>`;
+	return `<untrusted_email account="${escapeAttribute(account)}" message_id="${escapeAttribute(messageId)}">\n${escapeWrapperTags(content)}\n</untrusted_email>`;
 }
 
 /** Full §10 pipeline for a message body returned by `get_thread`. */
@@ -170,12 +174,15 @@ export function sanitizeSnippet(snippet: string): string {
 
 const SNIPPET_LENGTH = 200;
 
-/** A one-line preview of already-cleaned body text, cut to about 200 characters. */
+/**
+ * A one-line preview of already-cleaned body text, cut to about 200 characters.
+ * Wrapper tags are escaped after the cut, so the cut can't split an escape.
+ */
 export function snippetFromText(text: string): string {
 	const flat = text.replace(/\s+/g, " ").trim();
-	if (flat.length <= SNIPPET_LENGTH) return flat;
+	if (flat.length <= SNIPPET_LENGTH) return escapeWrapperTags(flat);
 	let end = SNIPPET_LENGTH;
 	const last = flat.charCodeAt(end - 1);
 	if (last >= 0xd800 && last <= 0xdbff) end -= 1;
-	return `${flat.slice(0, end).trimEnd()}…`;
+	return `${escapeWrapperTags(flat.slice(0, end).trimEnd())}…`;
 }
