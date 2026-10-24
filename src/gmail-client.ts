@@ -1,0 +1,266 @@
+/**
+ * Gmail REST client for one account (SPEC §6, §9, §11).
+ *
+ * Handles access tokens (encrypted KV cache, refresh, relink marking),
+ * one retry on rate limits, and mapping failures to ToolError codes.
+ * It refuses every send endpoint, so no code path can send mail.
+ */
+import { decryptJson, type EncryptedRecord, encryptJson, importKey } from "./crypto";
+import { type ErrorCode, ToolError } from "./errors";
+import { kvKeys, loadLinkedAccount } from "./token-store";
+import { GOOGLE_TOKEN_URL } from "./utils";
+
+const GMAIL_BASE = "https://gmail.googleapis.com/gmail/v1/users/me/";
+const EXPIRY_MARGIN_MS = 60_000;
+const KV_MIN_TTL_SECONDS = 60;
+const DEFAULT_BACKOFF_MS = 1000;
+const MAX_RETRY_AFTER_MS = 10_000;
+const RATE_LIMIT_REASONS = new Set(["rateLimitExceeded", "userRateLimitExceeded"]);
+
+type ClientEnv = Pick<
+	Env,
+	"TOKENS_KV" | "TOKEN_ENCRYPTION_KEY" | "GOOGLE_CLIENT_ID" | "GOOGLE_CLIENT_SECRET" | "PUBLIC_BASE_URL"
+>;
+
+/** The only fields ever logged (SPEC §11). */
+export type LogEntry = {
+	ts: string;
+	tool: string;
+	account: string;
+	status: number | null;
+	duration_ms: number;
+	error_code: ErrorCode | null;
+};
+
+export type GmailClientOptions = {
+	/** Tool name, for logs. */
+	tool: string;
+	sleep?: (ms: number) => Promise<void>;
+	log?: (entry: LogEntry) => void;
+};
+
+export type Query = Record<string, string | number | boolean | string[] | undefined>;
+
+type CachedAccessToken = { access_token: string; expires_at: number };
+
+function assertSafePath(path: string): void {
+	if (path.split(/[/?#]/).includes("send")) {
+		throw new Error("Refusing to call a Gmail send endpoint");
+	}
+	if (!/^[A-Za-z0-9_-]+(\/[A-Za-z0-9_-]+)*$/.test(path)) {
+		throw new Error("Invalid Gmail API path");
+	}
+}
+
+async function errorReasons(response: Response): Promise<string[]> {
+	try {
+		const body = (await response.clone().json()) as { error?: { errors?: { reason?: string }[] } };
+		return (body.error?.errors ?? []).map((e) => e.reason ?? "");
+	} catch {
+		return [];
+	}
+}
+
+function retryDelay(response: Response): number {
+	const seconds = Number(response.headers.get("Retry-After"));
+	return Number.isFinite(seconds) && seconds > 0 && seconds * 1000 <= MAX_RETRY_AFTER_MS
+		? seconds * 1000
+		: DEFAULT_BACKOFF_MS;
+}
+
+export class GmailClient {
+	private readonly sleep: (ms: number) => Promise<void>;
+	private readonly log: (entry: LogEntry) => void;
+	private keyPromise?: Promise<CryptoKey>;
+
+	constructor(
+		private readonly env: ClientEnv,
+		private readonly alias: string,
+		private readonly options: GmailClientOptions,
+	) {
+		this.sleep = options.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
+		this.log = options.log ?? ((entry) => console.log(JSON.stringify(entry)));
+	}
+
+	get<T>(path: string, query?: Query): Promise<T> {
+		return this.request<T>("GET", path, query);
+	}
+
+	post<T>(path: string, body: unknown, query?: Query): Promise<T> {
+		return this.request<T>("POST", path, query, body);
+	}
+
+	private error(code: ErrorCode, message: string): ToolError {
+		const details: Record<string, unknown> = { account: this.alias };
+		if (code === "ACCOUNT_NOT_LINKED" || code === "ACCOUNT_NEEDS_RELINK") {
+			details.relink_url = `${this.env.PUBLIC_BASE_URL}/link/${this.alias}`;
+		}
+		return new ToolError(code, message, details);
+	}
+
+	private needsRelink(): ToolError {
+		return this.error(
+			"ACCOUNT_NEEDS_RELINK",
+			`The ${this.alias} inbox needs to be re-linked before it can be used. Open relink_url to fix it.`,
+		);
+	}
+
+	private async markNeedsRelink(): Promise<void> {
+		await this.env.TOKENS_KV.put(kvKeys.status(this.alias), "needs_relink");
+		await this.env.TOKENS_KV.delete(kvKeys.accessToken(this.alias));
+	}
+
+	private key(): Promise<CryptoKey> {
+		this.keyPromise ??= importKey(this.env.TOKEN_ENCRYPTION_KEY);
+		return this.keyPromise;
+	}
+
+	private record(status: number | null, started: number, errorCode: ErrorCode | null) {
+		this.log({
+			ts: new Date().toISOString(),
+			tool: this.options.tool,
+			account: this.alias,
+			status,
+			duration_ms: Date.now() - started,
+			error_code: errorCode,
+		});
+	}
+
+	private async cachedAccessToken(): Promise<string | null> {
+		const raw = await this.env.TOKENS_KV.get(kvKeys.accessToken(this.alias));
+		if (!raw) return null;
+		try {
+			const cached = await decryptJson<CachedAccessToken>(await this.key(), JSON.parse(raw) as EncryptedRecord);
+			return cached.expires_at - EXPIRY_MARGIN_MS > Date.now() ? cached.access_token : null;
+		} catch {
+			return null;
+		}
+	}
+
+	private async refreshAccessToken(): Promise<string> {
+		if ((await this.env.TOKENS_KV.get(kvKeys.status(this.alias))) === "needs_relink") {
+			throw this.needsRelink();
+		}
+		const account = await loadLinkedAccount(this.env, this.alias);
+		if (!account) {
+			throw this.error("ACCOUNT_NOT_LINKED", `The ${this.alias} inbox isn't linked yet. Open relink_url to link it.`);
+		}
+
+		const started = Date.now();
+		let response: Response;
+		try {
+			response = await fetch(GOOGLE_TOKEN_URL, {
+				method: "POST",
+				headers: { "Content-Type": "application/x-www-form-urlencoded" },
+				body: new URLSearchParams({
+					client_id: this.env.GOOGLE_CLIENT_ID,
+					client_secret: this.env.GOOGLE_CLIENT_SECRET,
+					grant_type: "refresh_token",
+					refresh_token: account.refresh_token,
+				}).toString(),
+			});
+		} catch {
+			this.record(null, started, "UPSTREAM_ERROR");
+			throw this.error("UPSTREAM_ERROR", "Couldn't reach Google to refresh access.");
+		}
+
+		const body = (await response.json().catch(() => ({}))) as {
+			access_token?: string;
+			expires_in?: number;
+			error?: string;
+		};
+		if (!response.ok || !body.access_token) {
+			if (body.error === "invalid_grant") {
+				await this.markNeedsRelink();
+				this.record(response.status, started, "ACCOUNT_NEEDS_RELINK");
+				throw this.needsRelink();
+			}
+			this.record(response.status, started, "UPSTREAM_ERROR");
+			throw this.error("UPSTREAM_ERROR", "Google couldn't refresh access for this inbox.");
+		}
+
+		const expiresIn = body.expires_in ?? 0;
+		const ttl = expiresIn - EXPIRY_MARGIN_MS / 1000;
+		if (ttl >= KV_MIN_TTL_SECONDS) {
+			const sealed = await encryptJson(await this.key(), {
+				access_token: body.access_token,
+				expires_at: Date.now() + expiresIn * 1000,
+			} satisfies CachedAccessToken);
+			await this.env.TOKENS_KV.put(kvKeys.accessToken(this.alias), JSON.stringify(sealed), { expirationTtl: ttl });
+		}
+		return body.access_token;
+	}
+
+	private async request<T>(method: string, path: string, query?: Query, body?: unknown): Promise<T> {
+		assertSafePath(path);
+
+		const url = new URL(path, GMAIL_BASE);
+		for (const [name, value] of Object.entries(query ?? {})) {
+			if (value === undefined) continue;
+			for (const v of Array.isArray(value) ? value : [value]) url.searchParams.append(name, String(v));
+		}
+
+		let token = await this.cachedAccessToken();
+		let fromCache = token !== null;
+		token ??= await this.refreshAccessToken();
+		let rateLimitRetried = false;
+
+		for (;;) {
+			const started = Date.now();
+			let response: Response;
+			try {
+				response = await fetch(url, {
+					method,
+					headers: {
+						Authorization: `Bearer ${token}`,
+						...(body !== undefined ? { "Content-Type": "application/json" } : {}),
+					},
+					body: body !== undefined ? JSON.stringify(body) : undefined,
+				});
+			} catch {
+				this.record(null, started, "UPSTREAM_ERROR");
+				throw this.error("UPSTREAM_ERROR", "Couldn't reach Gmail.");
+			}
+
+			if (response.ok) {
+				this.record(response.status, started, null);
+				const text = await response.text();
+				return (text ? JSON.parse(text) : undefined) as T;
+			}
+
+			// A cached token can be revoked before it expires: drop it and refresh once.
+			if (response.status === 401 && fromCache) {
+				this.record(response.status, started, null);
+				await this.env.TOKENS_KV.delete(kvKeys.accessToken(this.alias));
+				token = await this.refreshAccessToken();
+				fromCache = false;
+				continue;
+			}
+
+			const reasons = response.status === 403 ? await errorReasons(response) : [];
+			const rateLimited = response.status === 429 || reasons.some((r) => RATE_LIMIT_REASONS.has(r));
+			if (rateLimited && !rateLimitRetried) {
+				this.record(response.status, started, null);
+				rateLimitRetried = true;
+				await this.sleep(retryDelay(response));
+				continue;
+			}
+
+			let error: ToolError;
+			if (rateLimited) {
+				error = this.error("GMAIL_RATE_LIMITED", "Gmail is rate limiting this inbox. Try again shortly.");
+			} else if (reasons.includes("insufficientPermissions")) {
+				await this.markNeedsRelink();
+				error = this.needsRelink();
+			} else if (response.status === 404) {
+				error = this.error("NOT_FOUND", "Gmail couldn't find that thread or message.");
+			} else if (response.status === 400) {
+				error = this.error("INVALID_INPUT", "Gmail rejected the request as invalid.");
+			} else {
+				error = this.error("UPSTREAM_ERROR", "The Gmail request failed.");
+			}
+			this.record(response.status, started, error.code);
+			throw error;
+		}
+	}
+}

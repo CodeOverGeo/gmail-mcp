@@ -1,0 +1,342 @@
+import { env } from "cloudflare:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ToolError } from "../src/errors";
+import { GmailClient, type LogEntry } from "../src/gmail-client";
+import { loadLinkedAccount, saveLinkedAccount } from "../src/token-store";
+
+const TOKEN_URL = "https://oauth2.googleapis.com/token";
+const GMAIL = "https://gmail.googleapis.com/gmail/v1/users/me/";
+
+type Route = (request: Request) => Response | Promise<Response>;
+
+/** Routes fetches to Google's token endpoint and the Gmail API; anything else fails the test. */
+function mockGoogle({ token, gmail }: { token?: Route; gmail?: Route }) {
+	const calls = { token: [] as Request[], gmail: [] as Request[] };
+	vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+		const request = new Request(input, init);
+		if (request.url === TOKEN_URL && token) {
+			calls.token.push(request.clone());
+			return token(request);
+		}
+		if (request.url.startsWith(GMAIL) && gmail) {
+			calls.gmail.push(request.clone());
+			return gmail(request);
+		}
+		throw new Error(`unexpected fetch: ${request.method} ${request.url}`);
+	});
+	return calls;
+}
+
+const okToken: Route = () => Response.json({ access_token: "ya29.fresh", expires_in: 3599, scope: "x", token_type: "Bearer" });
+const okGmail: Route = () => Response.json({ labels: [] });
+
+function gmailError(status: number, reason?: string, message = "secret upstream detail") {
+	return () =>
+		Response.json(
+			{ error: { code: status, message, errors: reason ? [{ reason, message }] : [] } },
+			{ status },
+		);
+}
+
+let logs: LogEntry[];
+let sleep: ReturnType<typeof vi.fn<(ms: number) => Promise<void>>>;
+
+function client(alias = "personal", tool = "test_tool") {
+	return new GmailClient(env, alias, { tool, sleep, log: (entry) => logs.push(entry) });
+}
+
+async function link(alias = "personal") {
+	await saveLinkedAccount(env, alias, {
+		refresh_token: "1//refresh-secret",
+		email: "pjackaber@gmail.com",
+		scopes: ["https://www.googleapis.com/auth/gmail.modify"],
+		linked_at: "2026-10-23T12:00:00.000Z",
+	});
+}
+
+async function errorOf(promise: Promise<unknown>): Promise<ToolError> {
+	try {
+		await promise;
+	} catch (e) {
+		if (e instanceof ToolError) return e;
+		throw e;
+	}
+	throw new Error("expected a ToolError");
+}
+
+beforeEach(async () => {
+	logs = [];
+	sleep = vi.fn(async () => {});
+	for (const prefix of ["gmail:", "gmail-access:", "gmail-status:"]) {
+		for (const alias of ["personal", "professional"]) await env.TOKENS_KV.delete(`${prefix}${alias}`);
+	}
+});
+
+afterEach(() => {
+	vi.restoreAllMocks();
+});
+
+describe("account state", () => {
+	it("reports ACCOUNT_NOT_LINKED without calling Google", async () => {
+		const calls = mockGoogle({ token: okToken, gmail: okGmail });
+		const err = await errorOf(client().get("labels"));
+		expect(err.code).toBe("ACCOUNT_NOT_LINKED");
+		expect(err.details).toEqual({ account: "personal", relink_url: "https://mcp.example.com/link/personal" });
+		expect(calls.token).toHaveLength(0);
+		expect(calls.gmail).toHaveLength(0);
+	});
+
+	it("reports ACCOUNT_NEEDS_RELINK from the marker without calling Google", async () => {
+		await link();
+		await env.TOKENS_KV.put("gmail-status:personal", "needs_relink");
+		const calls = mockGoogle({ token: okToken, gmail: okGmail });
+
+		const err = await errorOf(client().get("labels"));
+
+		expect(err.code).toBe("ACCOUNT_NEEDS_RELINK");
+		expect(err.details.relink_url).toBe("https://mcp.example.com/link/personal");
+		expect(calls.token).toHaveLength(0);
+	});
+
+	it("keeps accounts independent", async () => {
+		await link("personal");
+		await env.TOKENS_KV.put("gmail-status:professional", "needs_relink");
+		mockGoogle({ token: okToken, gmail: okGmail });
+
+		await expect(client("personal").get("labels")).resolves.toEqual({ labels: [] });
+		expect((await errorOf(client("professional").get("labels"))).code).toBe("ACCOUNT_NEEDS_RELINK");
+	});
+});
+
+describe("access tokens", () => {
+	it("refreshes with the stored refresh token and calls Gmail with it", async () => {
+		await link();
+		const calls = mockGoogle({ token: okToken, gmail: okGmail });
+
+		await client().get("labels");
+
+		const form = new URLSearchParams(await calls.token[0].text());
+		expect(Object.fromEntries(form)).toEqual({
+			client_id: "test-client-id.apps.googleusercontent.com",
+			client_secret: "test-client-secret",
+			grant_type: "refresh_token",
+			refresh_token: "1//refresh-secret",
+		});
+		expect(calls.gmail[0].headers.get("authorization")).toBe("Bearer ya29.fresh");
+	});
+
+	it("caches the access token encrypted in KV and reuses it", async () => {
+		await link();
+		const calls = mockGoogle({ token: okToken, gmail: okGmail });
+
+		await client().get("labels");
+		await client().get("labels");
+
+		expect(calls.token).toHaveLength(1);
+		expect(calls.gmail).toHaveLength(2);
+		const raw = await env.TOKENS_KV.get("gmail-access:personal");
+		expect(raw).not.toBeNull();
+		expect(raw).not.toContain("ya29");
+	});
+
+	it("refreshes when the cached token is within 60s of expiry", async () => {
+		await link();
+		const calls = mockGoogle({ token: okToken, gmail: okGmail });
+		await client().get("labels");
+
+		vi.spyOn(Date, "now").mockReturnValue(Date.now() + (3599 - 30) * 1000);
+		await client().get("labels");
+
+		expect(calls.token).toHaveLength(2);
+	});
+
+	it("does not cache tokens too short-lived for KV's 60s minimum TTL", async () => {
+		await link();
+		mockGoogle({ token: () => Response.json({ access_token: "ya29.short", expires_in: 90 }), gmail: okGmail });
+		await client().get("labels");
+		expect(await env.TOKENS_KV.get("gmail-access:personal")).toBeNull();
+	});
+
+	it("marks the account needs_relink on invalid_grant and keeps the stored record", async () => {
+		await link();
+		await env.TOKENS_KV.put("gmail-access:personal", "stale");
+		const calls = mockGoogle({
+			token: () => Response.json({ error: "invalid_grant", error_description: "Token has been expired or revoked." }, { status: 400 }),
+			gmail: okGmail,
+		});
+
+		const err = await errorOf(client().get("labels"));
+
+		expect(err.code).toBe("ACCOUNT_NEEDS_RELINK");
+		expect(await env.TOKENS_KV.get("gmail-status:personal")).toBe("needs_relink");
+		expect(await env.TOKENS_KV.get("gmail-access:personal")).toBeNull();
+		expect(await loadLinkedAccount(env, "personal")).not.toBeNull();
+		expect(calls.gmail).toHaveLength(0);
+
+		await errorOf(client().get("labels"));
+		expect(calls.token).toHaveLength(1);
+	});
+
+	it("reports other refresh failures as UPSTREAM_ERROR without marking the account", async () => {
+		await link();
+		mockGoogle({ token: () => new Response("internal details", { status: 500 }), gmail: okGmail });
+
+		const err = await errorOf(client().get("labels"));
+
+		expect(err.code).toBe("UPSTREAM_ERROR");
+		expect(err.message).not.toContain("internal details");
+		expect(await env.TOKENS_KV.get("gmail-status:personal")).toBeNull();
+	});
+
+	it("drops a rejected cached token, refreshes once and retries", async () => {
+		await link();
+		let gmailCalls = 0;
+		const calls = mockGoogle({
+			token: okToken,
+			gmail: () => (++gmailCalls === 2 ? gmailError(401)() : okGmail(new Request(GMAIL))),
+		});
+		await client().get("labels");
+
+		await expect(client().get("labels")).resolves.toEqual({ labels: [] });
+		expect(calls.token).toHaveLength(2);
+		expect(calls.gmail).toHaveLength(3);
+	});
+
+	it("does not loop when a fresh token is also rejected", async () => {
+		await link();
+		const calls = mockGoogle({ token: okToken, gmail: gmailError(401) });
+		expect((await errorOf(client().get("labels"))).code).toBe("UPSTREAM_ERROR");
+		expect(calls.gmail).toHaveLength(1);
+	});
+});
+
+describe("requests", () => {
+	beforeEach(() => link());
+
+	it("builds the URL with repeated query params and sends JSON bodies", async () => {
+		const calls = mockGoogle({ token: okToken, gmail: okGmail });
+
+		await client().get("threads/t1", { format: "metadata", metadataHeaders: ["From", "Subject"], skip: undefined });
+		await client().post("threads/t1/modify", { addLabelIds: ["STARRED"] });
+
+		const url = new URL(calls.gmail[0].url);
+		expect(url.pathname).toBe("/gmail/v1/users/me/threads/t1");
+		expect(url.searchParams.get("format")).toBe("metadata");
+		expect(url.searchParams.getAll("metadataHeaders")).toEqual(["From", "Subject"]);
+		expect(url.searchParams.has("skip")).toBe(false);
+		expect(calls.gmail[1].method).toBe("POST");
+		expect(calls.gmail[1].headers.get("content-type")).toBe("application/json");
+		expect(await calls.gmail[1].json()).toEqual({ addLabelIds: ["STARRED"] });
+	});
+
+	it.each(["drafts/send", "messages/send", "/messages/send", "drafts/send?x=1", "messages/abc/../send"])(
+		"refuses to call a send endpoint: %s",
+		async (path) => {
+			const calls = mockGoogle({ token: okToken, gmail: okGmail });
+			await expect(client().post(path, {})).rejects.toThrow(/send/i);
+			expect(calls.gmail).toHaveLength(0);
+		},
+	);
+
+	it.each(["../profile", "threads/a b", "https://evil.example/x"])("refuses odd paths: %s", async (path) => {
+		const calls = mockGoogle({ token: okToken, gmail: okGmail });
+		await expect(client().get(path)).rejects.toThrow();
+		expect(calls.gmail).toHaveLength(0);
+	});
+
+	it("retries once after a 429 and succeeds", async () => {
+		let n = 0;
+		mockGoogle({ token: okToken, gmail: () => (++n === 1 ? gmailError(429)() : okGmail(new Request(GMAIL))) });
+
+		await expect(client().get("labels")).resolves.toEqual({ labels: [] });
+		expect(sleep).toHaveBeenCalledOnce();
+	});
+
+	it("honours a short Retry-After", async () => {
+		let n = 0;
+		mockGoogle({
+			token: okToken,
+			gmail: () => (++n === 1 ? new Response("", { status: 429, headers: { "Retry-After": "3" } }) : okGmail(new Request(GMAIL))),
+		});
+		await client().get("labels");
+		expect(sleep).toHaveBeenCalledWith(3000);
+	});
+
+	it("reports GMAIL_RATE_LIMITED after one retry", async () => {
+		const calls = mockGoogle({ token: okToken, gmail: gmailError(429) });
+		expect((await errorOf(client().get("labels"))).code).toBe("GMAIL_RATE_LIMITED");
+		expect(calls.gmail).toHaveLength(2);
+	});
+
+	it.each(["rateLimitExceeded", "userRateLimitExceeded"])("treats a 403 %s as a rate limit", async (reason) => {
+		const calls = mockGoogle({ token: okToken, gmail: gmailError(403, reason) });
+		expect((await errorOf(client().get("labels"))).code).toBe("GMAIL_RATE_LIMITED");
+		expect(calls.gmail).toHaveLength(2);
+	});
+
+	it("marks the account needs_relink on insufficient permissions", async () => {
+		mockGoogle({ token: okToken, gmail: gmailError(403, "insufficientPermissions") });
+		expect((await errorOf(client().get("labels"))).code).toBe("ACCOUNT_NEEDS_RELINK");
+		expect(await env.TOKENS_KV.get("gmail-status:personal")).toBe("needs_relink");
+	});
+
+	it.each([
+		[404, "NOT_FOUND"],
+		[400, "INVALID_INPUT"],
+		[403, "UPSTREAM_ERROR"],
+		[500, "UPSTREAM_ERROR"],
+		[503, "UPSTREAM_ERROR"],
+	])("maps Gmail %i to %s with a generic message", async (status, code) => {
+		mockGoogle({ token: okToken, gmail: gmailError(status) });
+		const err = await errorOf(client().get("threads/t1"));
+		expect(err.code).toBe(code);
+		expect(err.message).not.toContain("secret upstream detail");
+		expect(err.details.account).toBe("personal");
+	});
+
+	it("reports network failures as UPSTREAM_ERROR", async () => {
+		mockGoogle({
+			token: okToken,
+			gmail: () => {
+				throw new TypeError("network down");
+			},
+		});
+		expect((await errorOf(client().get("labels"))).code).toBe("UPSTREAM_ERROR");
+	});
+});
+
+describe("logging", () => {
+	beforeEach(() => link());
+
+	it("logs only timestamp, tool, account, status, duration and error code", async () => {
+		mockGoogle({ token: okToken, gmail: okGmail });
+		await client("personal", "search_threads").get("threads", { q: "from:silva@clinic.example secret" });
+
+		expect(logs).toHaveLength(1);
+		expect(Object.keys(logs[0]).sort()).toEqual(["account", "duration_ms", "error_code", "status", "tool", "ts"]);
+		expect(logs[0]).toMatchObject({ tool: "search_threads", account: "personal", status: 200, error_code: null });
+		expect(typeof logs[0].duration_ms).toBe("number");
+	});
+
+	it("logs each attempt with its error code and nothing sensitive", async () => {
+		mockGoogle({ token: okToken, gmail: gmailError(429) });
+		await errorOf(client().get("threads", { q: "from:silva secret" }));
+
+		expect(logs.map((l) => [l.status, l.error_code])).toEqual([
+			[429, null],
+			[429, "GMAIL_RATE_LIMITED"],
+		]);
+		const text = JSON.stringify(logs);
+		for (const secret of ["silva", "secret", "ya29", "refresh", "threads", "upstream detail"]) {
+			expect(text).not.toContain(secret);
+		}
+	});
+
+	it("writes JSON lines to console.log by default", async () => {
+		mockGoogle({ token: okToken, gmail: okGmail });
+		const consoleSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+		await new GmailClient(env, "personal", { tool: "list_accounts" }).get("labels");
+		expect(consoleSpy).toHaveBeenCalledOnce();
+		expect(JSON.parse(consoleSpy.mock.calls[0][0] as string)).toMatchObject({ tool: "list_accounts", status: 200 });
+	});
+});
