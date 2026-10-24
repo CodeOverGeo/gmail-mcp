@@ -1,4 +1,4 @@
 GOOGLE_CLIENT_ID=<your google oauth client id>
 GOOGLE_CLIENT_SECRET=<your google oauth client secret>
-COOKIE_ENCRYPTION_KEY=<your cookie cookie encryption key>
-HOSTED_DOMAIN=<optional: use this when restrict google account domain>
+COOKIE_ENCRYPTION_KEY=<random string, e.g. openssl rand -hex 32>
+TOKEN_ENCRYPTION_KEY=<32 random bytes, base64: openssl rand -base64 32>

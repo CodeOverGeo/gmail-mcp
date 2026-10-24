@@ -4,17 +4,13 @@ import { createMcpHandler } from "agents/mcp/server";
 import { z } from "zod";
 import { GoogleHandler } from "./google-handler";
 
-// Context from the auth process, encrypted and stored in the auth token.
-// Read it inside the server with `getMcpAuthContext()?.props`.
-export type Props = {
-	name: string;
-	email: string;
-	accessToken: string;
-};
+// Context from the auth process (see ./utils), encrypted and stored in the
+// auth token. Read it inside the server with `getMcpAuthContext()?.props`.
+export type { Props } from "./utils";
 
 function createServer() {
 	const server = new McpServer({
-		name: "Google OAuth Proxy Demo",
+		name: "Gmail MCP",
 		version: "0.0.1",
 	});
 

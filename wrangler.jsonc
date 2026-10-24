@@ -4,16 +4,29 @@
  */
 {
   "$schema": "node_modules/wrangler/config-schema.json",
-  "name": "mcp-google-oauth",
+  "name": "gmail-mcp",
   "main": "src/index.ts",
   "compatibility_date": "2025-03-10",
   "compatibility_flags": ["nodejs_compat"],
+  "vars": {
+    "ALLOWED_LOGIN_EMAILS": "pjackaber@gmail.com,alex.work@example.com",
+    "ACCOUNTS": "{\"personal\":\"pjackaber@gmail.com\",\"professional\":\"alex.work@example.com\"}",
+    "PUBLIC_BASE_URL": "https://mcp.example.com"
+  },
   "kv_namespaces": [
     {
       "binding": "OAUTH_KV",
       "id": "<Add-KV-ID>"
+    },
+    {
+      "binding": "TOKENS_KV",
+      "id": "<Add-KV-ID>"
     }
   ],
+  // Set with `wrangler secret put`, or in .dev.vars locally. Never in this file.
+  "secrets": {
+    "required": ["GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET", "COOKIE_ENCRYPTION_KEY", "TOKEN_ENCRYPTION_KEY"]
+  },
   "observability": {
     "enabled": true
   },

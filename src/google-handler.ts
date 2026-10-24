@@ -1,6 +1,14 @@
 import type { AuthRequest, OAuthHelpers } from "@cloudflare/workers-oauth-provider";
 import { Hono } from "hono";
-import { fetchUpstreamAuthToken, getUpstreamAuthorizeUrl, type Props } from "./utils";
+import { verifiedIdentity } from "./id-token";
+import { forbiddenResponse, isAllowedLogin } from "./login";
+import {
+	fetchUpstreamAuthToken,
+	GOOGLE_AUTHORIZE_URL,
+	GOOGLE_TOKEN_URL,
+	getUpstreamAuthorizeUrl,
+	type Props,
+} from "./utils";
 import {
 	addApprovedClient,
 	bindStateToSession,
@@ -39,8 +47,8 @@ app.get("/authorize", async (c) => {
 		client: await c.env.OAUTH_PROVIDER.lookupClient(clientId),
 		csrfToken,
 		server: {
-			description: "This MCP Server is a demo for Google OAuth.",
-			name: "Google OAuth Demo",
+			description: "Search, read, label and draft across Geo's Gmail inboxes.",
+			name: "Gmail MCP",
 		},
 		setCookie,
 		state: { oauthReqInfo },
@@ -90,12 +98,11 @@ app.post("/authorize", async (c) => {
 
 		return redirectToGoogle(c.req.raw, c.env, stateToken, Object.fromEntries(headers));
 	} catch (error: any) {
-		console.error("POST /authorize error:", error);
 		if (error instanceof OAuthError) {
 			return error.toResponse();
 		}
-		// Unexpected non-OAuth error
-		return c.text(`Internal server error: ${error.message}`, 500);
+		console.error(JSON.stringify({ event: "authorize_error", error: error?.name ?? "unknown" }));
+		return c.text("Internal server error", 500);
 	}
 });
 
@@ -110,11 +117,11 @@ async function redirectToGoogle(
 			...headers,
 			location: getUpstreamAuthorizeUrl({
 				clientId: env.GOOGLE_CLIENT_ID,
-				hostedDomain: env.HOSTED_DOMAIN,
 				redirectUri: new URL("/callback", request.url).href,
-				scope: "email profile",
+				// Login only proves who is signing in; Gmail access is granted per inbox via /link.
+				scope: "openid email",
 				state: stateToken,
-				upstreamUrl: "https://accounts.google.com/o/oauth2/v2/auth",
+				upstreamUrl: GOOGLE_AUTHORIZE_URL,
 			}),
 		},
 		status: 302,
@@ -125,9 +132,10 @@ async function redirectToGoogle(
  * OAuth Callback Endpoint
  *
  * This route handles the callback from Google after user authentication.
- * It exchanges the temporary code for an access token, then stores some
- * user metadata & the auth token as part of the 'props' on the token passed
- * down to the client. It ends by redirecting the client back to _its_ callback URL
+ * It exchanges the temporary code for tokens, checks the ID token's email
+ * against the login allowlist, and stores that email as the 'props' on the
+ * token passed down to the client. It ends by redirecting the client back
+ * to _its_ callback URL
  *
  * SECURITY: This endpoint validates that the state parameter from Google
  * matches both:
@@ -165,47 +173,33 @@ app.get("/callback", async (c) => {
 		return c.text("Missing code", 400);
 	}
 
-	const [accessToken, googleErrResponse] = await fetchUpstreamAuthToken({
+	const [tokens, googleErrResponse] = await fetchUpstreamAuthToken({
 		clientId: c.env.GOOGLE_CLIENT_ID,
 		clientSecret: c.env.GOOGLE_CLIENT_SECRET,
 		code,
 		grantType: "authorization_code",
 		redirectUri: new URL("/callback", c.req.url).href,
-		upstreamUrl: "https://accounts.google.com/o/oauth2/token",
+		upstreamUrl: GOOGLE_TOKEN_URL,
 	});
 	if (googleErrResponse) {
 		return googleErrResponse;
 	}
 
-	// Fetch the user info from Google
-	const userResponse = await fetch("https://www.googleapis.com/oauth2/v2/userinfo", {
-		headers: {
-			Authorization: `Bearer ${accessToken}`,
-		},
-	});
-	if (!userResponse.ok) {
-		return c.text(`Failed to fetch user info: ${await userResponse.text()}`, 500);
+	// SPEC §5.1: only verified, allowlisted Google accounts may sign in.
+	const identity = verifiedIdentity(tokens.id_token ?? "", c.env.GOOGLE_CLIENT_ID);
+	if (!identity || !isAllowedLogin(identity.email, c.env.ALLOWED_LOGIN_EMAILS)) {
+		return forbiddenResponse();
 	}
-
-	const { id, name, email } = (await userResponse.json()) as {
-		id: string;
-		name: string;
-		email: string;
-	};
 
 	// Return back to the MCP client a new token
 	const { redirectTo } = await c.env.OAUTH_PROVIDER.completeAuthorization({
 		metadata: {
-			label: name,
+			label: identity.email,
 		},
-		props: {
-			accessToken,
-			email,
-			name,
-		} as Props,
+		props: { email: identity.email } satisfies Props,
 		request: oauthReqInfo,
 		scope: oauthReqInfo.scope,
-		userId: id,
+		userId: identity.sub,
 	});
 
 	// Clear the session binding cookie (one-time use) by creating response with headers
