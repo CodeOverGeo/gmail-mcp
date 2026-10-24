@@ -24,6 +24,29 @@ describe("worker routing", () => {
 		expect(response.headers.get("location")).toMatch(/^https:\/\/accounts\.google\.com\//);
 	});
 
+	it("serves a public homepage that links to the privacy policy", async () => {
+		const response = await fetchWorker("/");
+		expect(response.status).toBe(200);
+		expect(response.headers.get("content-type")).toMatch(/^text\/html/);
+		const html = await response.text();
+		expect(html).toContain('href="/privacy"');
+		expect(html).toMatch(/Gmail/);
+	});
+
+	it("serves a privacy policy with Google's Limited Use statement", async () => {
+		const response = await fetchWorker("/privacy");
+		expect(response.status).toBe(200);
+		const html = await response.text();
+		expect(html).toMatch(/Limited Use/);
+		expect(html).toContain("https://developers.google.com/terms/api-services-user-data-policy");
+		expect(html).toContain("https://myaccount.google.com/permissions");
+		expect(html).toMatch(/never sends/i);
+	});
+
+	it("still returns 404 for unknown paths", async () => {
+		expect((await fetchWorker("/nope")).status).toBe(404);
+	});
+
 	it("publishes OAuth metadata for Claude's connector", async () => {
 		const response = await fetchWorker("/.well-known/oauth-authorization-server");
 		expect(response.status).toBe(200);

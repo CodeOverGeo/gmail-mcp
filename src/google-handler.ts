@@ -3,6 +3,7 @@ import { Hono } from "hono";
 import { verifiedIdentity } from "./id-token";
 import { LinkHandler } from "./link";
 import { forbiddenResponse, isAllowedLogin } from "./login";
+import { homePage, privacyPage } from "./pages";
 import {
 	fetchUpstreamAuthToken,
 	GOOGLE_AUTHORIZE_URL,
@@ -23,6 +24,10 @@ import {
 } from "./workers-oauth-utils";
 
 const app = new Hono<{ Bindings: Env & { OAUTH_PROVIDER: OAuthHelpers } }>();
+
+// Public pages Google requires for a production OAuth app (SPEC §12).
+app.get("/", () => homePage());
+app.get("/privacy", () => privacyPage());
 
 // Per-inbox Gmail linking (SPEC §5.2), separate from the login flow below.
 app.route("/link", LinkHandler);
