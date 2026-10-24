@@ -2,22 +2,10 @@
  * The `find_awaiting_reply` filter (SPEC §7). Pure functions over Gmail
  * `threads.get?format=metadata` responses; fetching lives elsewhere.
  */
+import { type GmailMessage, type GmailThread, header } from "./gmail";
 import { sanitizeSnippet } from "./sanitize";
 
-export type GmailHeader = { name: string; value: string };
-
-export type GmailMessage = {
-	id: string;
-	threadId: string;
-	labelIds?: string[];
-	internalDate?: string;
-	payload?: { headers?: GmailHeader[] };
-};
-
-export type GmailThread = {
-	id: string;
-	messages?: GmailMessage[];
-};
+export type { GmailMessage, GmailThread };
 
 export type AwaitingReplyThread = {
 	thread_id: string;
@@ -46,11 +34,6 @@ const BULK_PRECEDENCE = new Set(["bulk", "list", "junk"]);
 
 export function awaitingReplyQuery(days: number): string {
 	return `in:inbox newer_than:${days}d -category:promotions -category:social -category:updates -category:forums`;
-}
-
-function header(message: GmailMessage, name: string): string | undefined {
-	const lower = name.toLowerCase();
-	return message.payload?.headers?.find((h) => h.name.toLowerCase() === lower)?.value;
 }
 
 /** The address part of a From header: `Name <a@b>` → `a@b`. */
