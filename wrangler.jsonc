@@ -9,8 +9,8 @@
   "compatibility_date": "2025-03-10",
   "compatibility_flags": ["nodejs_compat"],
   "vars": {
-    "ALLOWED_LOGIN_EMAILS": "pjackaber@gmail.com,alex.work@example.com",
-    "ACCOUNTS": "{\"personal\":\"pjackaber@gmail.com\",\"professional\":\"alex.work@example.com\"}",
+    "ALLOWED_LOGIN_EMAILS": "alex.personal@example.com,alex.work@example.com",
+    "ACCOUNTS": "{\"personal\":\"alex.personal@example.com\",\"professional\":\"alex.work@example.com\"}",
     "PUBLIC_BASE_URL": "https://mcp.example.com"
   },
   "kv_namespaces": [

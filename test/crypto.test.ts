@@ -7,7 +7,7 @@ function randomKeyBase64(): string {
 
 const record = {
 	refresh_token: "1//0g-secret",
-	email: "pjackaber@gmail.com",
+	email: "alex.personal@example.com",
 	scopes: ["openid", "email", "https://www.googleapis.com/auth/gmail.modify"],
 	linked_at: "2026-10-23T12:00:00.000Z",
 };

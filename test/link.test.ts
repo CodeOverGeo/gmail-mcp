@@ -16,7 +16,7 @@ function tokenResponse(overrides: { email?: string; scope?: string; refresh_toke
 		expires_in: 3599,
 		refresh_token: "1//refresh-secret",
 		scope: `openid ${GMAIL_MODIFY} https://www.googleapis.com/auth/userinfo.email`,
-		id_token: fakeIdToken({ email: overrides.email ?? "pjackaber@gmail.com" }),
+		id_token: fakeIdToken({ email: overrides.email ?? "alex.personal@example.com" }),
 	};
 	if (overrides.scope !== undefined) body.scope = overrides.scope;
 	if ("refresh_token" in overrides) body.refresh_token = overrides.refresh_token;
@@ -71,7 +71,7 @@ describe("GET /link/:alias", () => {
 			access_type: "offline",
 			prompt: "consent",
 			include_granted_scopes: "false",
-			login_hint: "pjackaber@gmail.com",
+			login_hint: "alex.personal@example.com",
 		});
 		expect(params.state).toMatch(/^[0-9a-f]{64}$/);
 	});
@@ -95,19 +95,19 @@ describe("GET /link/callback", () => {
 		await env.TOKENS_KV.put("gmail-status:personal", "needs_relink");
 		await env.TOKENS_KV.put("gmail-access:personal", "stale");
 		const state = await startLink("personal");
-		mockGoogleToken(tokenResponse({ email: "PJackaber@Gmail.com" }));
+		mockGoogleToken(tokenResponse({ email: "Alex.Personal@Example.com" }));
 
 		const response = await get(`/link/callback?state=${state}&code=auth-code`);
 
 		expect(response.status).toBe(200);
-		expect(await response.text()).toContain("personal linked as pjackaber@gmail.com");
+		expect(await response.text()).toContain("personal linked as alex.personal@example.com");
 
 		const raw = await env.TOKENS_KV.get("gmail:personal");
 		expect(raw).not.toContain("refresh-secret");
 		expect(JSON.parse(raw!)).toMatchObject({ v: 1 });
 
 		const record = await loadLinkedAccount(env, "personal");
-		expect(record).toMatchObject({ refresh_token: "1//refresh-secret", email: "pjackaber@gmail.com" });
+		expect(record).toMatchObject({ refresh_token: "1//refresh-secret", email: "alex.personal@example.com" });
 		expect(record!.scopes).toContain(GMAIL_MODIFY);
 		expect(Date.parse(record!.linked_at)).not.toBeNaN();
 
@@ -145,14 +145,14 @@ describe("GET /link/callback", () => {
 		const response = await get(`/link/callback?state=${state}&code=auth-code`);
 
 		expect(response.status).toBe(403);
-		expect(await response.text()).not.toContain("pjackaber");
+		expect(await response.text()).not.toContain("alex.personal");
 		expect(await env.TOKENS_KV.get("gmail:personal")).toBeNull();
 	});
 
 	it("rejects the other alias's account and keeps the existing record", async () => {
 		await env.TOKENS_KV.put("gmail:professional", "existing");
 		const state = await startLink("professional");
-		mockGoogleToken(tokenResponse({ email: "pjackaber@gmail.com" }));
+		mockGoogleToken(tokenResponse({ email: "alex.personal@example.com" }));
 
 		const response = await get(`/link/callback?state=${state}&code=auth-code`);
 

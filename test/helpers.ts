@@ -10,7 +10,7 @@ export function fakeIdToken(claims: Record<string, unknown> = {}): string {
 		iss: "https://accounts.google.com",
 		aud: TEST_CLIENT_ID,
 		sub: "1234567890",
-		email: "pjackaber@gmail.com",
+		email: "alex.personal@example.com",
 		email_verified: true,
 		iat: Math.floor(Date.now() / 1000),
 		exp: Math.floor(Date.now() / 1000) + 3600,

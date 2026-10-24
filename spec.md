@@ -27,7 +27,7 @@ A remote MCP server on Cloudflare Workers that lets Claude read, search, summari
 
 | Alias | Email | Use |
 |---|---|---|
-| `personal` | pjackaber@gmail.com | Personal mail |
+| `personal` | alex.personal@example.com | Personal mail |
 | `professional` | alex.work@example.com | Jobs, medical offices, formal correspondence |
 
 Aliases and expected emails are configured in `wrangler.jsonc` vars (see §8), not hardcoded.
@@ -85,7 +85,7 @@ There are two independent flows. Keep them separate in code.
   3. **Verify the ID token email equals the expected email for that alias.** Mismatch → reject and store nothing. This check is what prevents anyone else's inbox from being linked, so there's no separate session needed on `/link`.
   4. Confirm the granted scopes include `gmail.modify`.
   5. Encrypt and store the refresh token (§6).
-  6. Show a minimal success page: "personal linked as pjackaber@gmail.com".
+  6. Show a minimal success page: "personal linked as alex.personal@example.com".
 - Re-running `/link/:alias` overwrites that alias only.
 
 ## 6. Token storage
@@ -152,8 +152,8 @@ Returns `[{ alias, email, status: "ok" | "needs_relink" | "not_linked", link_url
 **`wrangler.jsonc` vars**
 ```jsonc
 "vars": {
-  "ALLOWED_LOGIN_EMAILS": "pjackaber@gmail.com,alex.work@example.com",
-  "ACCOUNTS": "{\"personal\":\"pjackaber@gmail.com\",\"professional\":\"alex.work@example.com\"}",
+  "ALLOWED_LOGIN_EMAILS": "alex.personal@example.com,alex.work@example.com",
+  "ACCOUNTS": "{\"personal\":\"alex.personal@example.com\",\"professional\":\"alex.work@example.com\"}",
   "PUBLIC_BASE_URL": "https://mcp.example.com"
 }
 ```

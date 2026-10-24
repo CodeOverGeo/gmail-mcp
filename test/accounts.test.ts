@@ -3,8 +3,8 @@ import { parseAccounts } from "../src/accounts";
 
 describe("parseAccounts", () => {
 	it("maps aliases to lowercased emails", () => {
-		expect(parseAccounts('{"personal":"PJackaber@gmail.com","professional":"alex.work@example.com"}')).toEqual({
-			personal: "pjackaber@gmail.com",
+		expect(parseAccounts('{"personal":"Alex.Personal@example.com","professional":"alex.work@example.com"}')).toEqual({
+			personal: "alex.personal@example.com",
 			professional: "alex.work@example.com",
 		});
 	});

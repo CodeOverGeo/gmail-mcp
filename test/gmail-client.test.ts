@@ -48,7 +48,7 @@ function client(alias = "personal", tool = "test_tool") {
 async function link(alias = "personal") {
 	await saveLinkedAccount(env, alias, {
 		refresh_token: "1//refresh-secret",
-		email: "pjackaber@gmail.com",
+		email: "alex.personal@example.com",
 		scopes: ["https://www.googleapis.com/auth/gmail.modify"],
 		linked_at: "2026-10-23T12:00:00.000Z",
 	});

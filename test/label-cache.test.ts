@@ -22,7 +22,7 @@ beforeEach(async () => {
 	await env.TOKENS_KV.delete("gmail-labels:personal");
 	await saveLinkedAccount(env, "personal", {
 		refresh_token: "r",
-		email: "pjackaber@gmail.com",
+		email: "alex.personal@example.com",
 		scopes: [],
 		linked_at: "2026-10-23T00:00:00.000Z",
 	});

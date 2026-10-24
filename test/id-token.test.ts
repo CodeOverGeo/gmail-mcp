@@ -4,14 +4,14 @@ import { fakeIdToken, TEST_CLIENT_ID } from "./helpers";
 
 describe("verifiedIdentity", () => {
 	it("returns the subject and lowercased email from a valid token", () => {
-		expect(verifiedIdentity(fakeIdToken({ email: "PJackaber@Gmail.com" }), TEST_CLIENT_ID)).toEqual({
+		expect(verifiedIdentity(fakeIdToken({ email: "Alex.Personal@Example.com" }), TEST_CLIENT_ID)).toEqual({
 			sub: "1234567890",
-			email: "pjackaber@gmail.com",
+			email: "alex.personal@example.com",
 		});
 	});
 
 	it("accepts both Google issuer spellings", () => {
-		expect(verifiedIdentity(fakeIdToken({ iss: "accounts.google.com" }), TEST_CLIENT_ID)?.email).toBe("pjackaber@gmail.com");
+		expect(verifiedIdentity(fakeIdToken({ iss: "accounts.google.com" }), TEST_CLIENT_ID)?.email).toBe("alex.personal@example.com");
 	});
 
 	it.each([

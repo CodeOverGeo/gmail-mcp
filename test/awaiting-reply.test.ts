@@ -7,7 +7,7 @@ import {
 	type GmailThread,
 } from "../src/awaiting-reply";
 
-const OWN = "pjackaber@gmail.com";
+const OWN = "alex.personal@example.com";
 
 function message(
 	headers: Record<string, string>,
@@ -38,7 +38,7 @@ describe("exclusionReason", () => {
 	});
 
 	it("excludes messages sent by the account itself", () => {
-		expect(exclusionReason(message({ ...human, From: "Geo <PJackaber@Gmail.com>" }), OWN)).toBe("own");
+		expect(exclusionReason(message({ ...human, From: "Geo <Alex.Personal@Example.com>" }), OWN)).toBe("own");
 		expect(exclusionReason(message({ ...human, From: OWN }), OWN)).toBe("own");
 	});
 

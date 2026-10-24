@@ -72,7 +72,7 @@ describe("login callback", () => {
 	});
 
 	it("matches the allowlist case-insensitively", async () => {
-		const { response } = await callback({ email: "PJackaber@Gmail.COM" });
+		const { response } = await callback({ email: "Alex.Personal@Example.COM" });
 		expect(response.status).toBe(302);
 	});
 
@@ -84,7 +84,7 @@ describe("login callback", () => {
 		const { response, provider } = await callback(claims);
 		expect(response.status).toBe(403);
 		const body = await response.text();
-		expect(body).not.toMatch(/pjackaber|giovannirufino|allow/i);
+		expect(body).not.toMatch(/alex\.personal|alex\.work|allow/i);
 		expect(provider.completeAuthorization).not.toHaveBeenCalled();
 	});
 
