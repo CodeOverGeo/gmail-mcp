@@ -16,19 +16,22 @@
   "kv_namespaces": [
     {
       "binding": "OAUTH_KV",
-      "id": "<Add-KV-ID>"
+      "id": "00000000000000000000000000000001"
     },
     {
       "binding": "TOKENS_KV",
-      "id": "<Add-KV-ID>"
+      "id": "00000000000000000000000000000002"
     }
   ],
   // Set with `wrangler secret put`, or in .dev.vars locally. Never in this file.
   "secrets": {
     "required": ["GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET", "COOKIE_ENCRYPTION_KEY", "TOKEN_ENCRYPTION_KEY"]
   },
+  "routes": [{ "pattern": "mcp.example.com", "custom_domain": true }],
   "observability": {
-    "enabled": true
+    "enabled": true,
+    // OAuth callbacks carry auth codes in the query string; never log them (SPEC §11).
+    "redact_query_string": true
   },
   "dev": {
     "port": 8788
