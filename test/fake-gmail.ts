@@ -1,0 +1,117 @@
+import { vi } from "vitest";
+import type { GmailMessage, GmailPart } from "../src/gmail";
+import type { GmailLabel } from "../src/labels";
+
+const GMAIL = "https://gmail.googleapis.com/gmail/v1/users/me/";
+
+export function b64url(text: string): string {
+	return btoa(String.fromCharCode(...new TextEncoder().encode(text)))
+		.replace(/\+/g, "-")
+		.replace(/\//g, "_")
+		.replace(/=+$/, "");
+}
+
+export function fromB64url(data: string): string {
+	return atob(data.replace(/-/g, "+").replace(/_/g, "/"));
+}
+
+type MessageSpec = {
+	id: string;
+	headers: Record<string, string>;
+	labels?: string[];
+	internalDate?: string;
+	text?: string;
+	html?: string;
+	attachments?: { filename: string; mimeType: string; size: number }[];
+};
+
+export function message(threadId: string, spec: MessageSpec): GmailMessage {
+	const parts: GmailPart[] = [];
+	if (spec.text !== undefined) parts.push({ mimeType: "text/plain", filename: "", body: { size: spec.text.length, data: b64url(spec.text) } });
+	if (spec.html !== undefined) parts.push({ mimeType: "text/html", filename: "", body: { size: spec.html.length, data: b64url(spec.html) } });
+	for (const a of spec.attachments ?? []) {
+		parts.push({ mimeType: a.mimeType, filename: a.filename, body: { size: a.size, attachmentId: "att" } });
+	}
+	return {
+		id: spec.id,
+		threadId,
+		labelIds: spec.labels ?? ["INBOX"],
+		internalDate: spec.internalDate ?? "1760000000000",
+		payload: {
+			mimeType: "multipart/mixed",
+			headers: Object.entries(spec.headers).map(([name, value]) => ({ name, value })),
+			body: { size: 0 },
+			parts,
+		},
+	};
+}
+
+export type FakeGmail = ReturnType<typeof installFakeGmail>;
+
+/**
+ * Stands in for Google's token endpoint and the Gmail API. Records every
+ * request; any URL it doesn't know fails the test.
+ */
+export function installFakeGmail() {
+	const state = {
+		labels: [] as GmailLabel[],
+		threads: new Map<string, GmailMessage[]>(),
+		/** Results for threads.list, keyed by the exact `q`. */
+		listResults: new Map<string, { threads: { id: string; snippet: string }[]; nextPageToken?: string }>(),
+		requests: [] as { method: string; path: string; params: URLSearchParams; body?: unknown }[],
+		inFlight: 0,
+		peakInFlight: 0,
+		threadGetDelayMs: 0,
+	};
+
+	const json = (body: unknown, status = 200) => Response.json(body, { status });
+	const notFound = () => json({ error: { code: 404, message: "Requested entity was not found.", errors: [] } }, 404);
+
+	vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+		const request = new Request(input, init);
+		const url = new URL(request.url);
+
+		if (request.url === "https://oauth2.googleapis.com/token") {
+			return json({ access_token: "ya29.test", expires_in: 3599 });
+		}
+		if (!request.url.startsWith(GMAIL)) throw new Error(`unexpected fetch: ${request.url}`);
+
+		const path = url.pathname.slice("/gmail/v1/users/me/".length);
+		const body = request.method === "POST" ? await request.json() : undefined;
+		state.requests.push({ method: request.method, path, params: url.searchParams, body });
+
+		if (request.method === "GET" && path === "labels") return json({ labels: state.labels });
+
+		if (request.method === "GET" && path === "threads") {
+			const result = state.listResults.get(url.searchParams.get("q") ?? "") ?? { threads: [] };
+			return json({ ...result, resultSizeEstimate: result.threads.length });
+		}
+
+		const threadGet = /^threads\/([^/]+)$/.exec(path);
+		if (request.method === "GET" && threadGet) {
+			state.inFlight++;
+			state.peakInFlight = Math.max(state.peakInFlight, state.inFlight);
+			try {
+				if (state.threadGetDelayMs) await new Promise((r) => setTimeout(r, state.threadGetDelayMs));
+				const messages = state.threads.get(threadGet[1]);
+				return messages ? json({ id: threadGet[1], messages }) : notFound();
+			} finally {
+				state.inFlight--;
+			}
+		}
+
+		const modify = /^threads\/([^/]+)\/modify$/.exec(path);
+		if (request.method === "POST" && modify) {
+			return state.threads.has(modify[1]) ? json({ id: modify[1] }) : notFound();
+		}
+
+		if (request.method === "POST" && path === "drafts") {
+			const draft = body as { message: { threadId?: string } };
+			return json({ id: "r-draft-1", message: { id: "m-draft-1", threadId: draft.message.threadId ?? "t-new" } });
+		}
+
+		throw new Error(`fake Gmail has no route for ${request.method} ${path}`);
+	});
+
+	return state;
+}

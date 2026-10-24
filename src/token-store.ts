@@ -6,6 +6,7 @@ export const kvKeys = {
 	accessToken: (alias: string) => `gmail-access:${alias}`,
 	status: (alias: string) => `gmail-status:${alias}`,
 	linkState: (state: string) => `link-state:${state}`,
+	labels: (alias: string) => `gmail-labels:${alias}`,
 };
 
 export type LinkedAccount = {

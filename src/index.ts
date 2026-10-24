@@ -1,36 +1,17 @@
 import OAuthProvider from "@cloudflare/workers-oauth-provider";
-import { McpServer } from "@modelcontextprotocol/server";
 import { createMcpHandler } from "agents/mcp/server";
-import { z } from "zod";
 import { GoogleHandler } from "./google-handler";
+import { createServer } from "./server";
 
 // Context from the auth process (see ./utils), encrypted and stored in the
 // auth token. Read it inside the server with `getMcpAuthContext()?.props`.
 export type { Props } from "./utils";
 
-function createServer() {
-	const server = new McpServer({
-		name: "Gmail MCP",
-		version: "0.0.1",
-	});
-
-	server.registerTool(
-		"add",
-		{ inputSchema: z.object({ a: z.number(), b: z.number() }) },
-		async ({ a, b }) => ({
-			content: [{ text: String(a + b), type: "text" }],
-		}),
-	);
-
-	return server;
-}
-
-const mcpHandler = createMcpHandler(createServer);
-
 export default new OAuthProvider({
 	apiHandler: {
 		fetch(request: Request, env: Env, ctx: ExecutionContext) {
-			return mcpHandler(request, env, ctx);
+			// Stateless: a fresh server per request, bound to this request's env.
+			return createMcpHandler(() => createServer(env))(request, env, ctx);
 		},
 	},
 	apiRoute: "/mcp",
