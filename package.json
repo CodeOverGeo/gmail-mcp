@@ -1,0 +1,30 @@
+{
+	"name": "gmail-mcp",
+	"version": "0.0.1",
+	"private": true,
+	"scripts": {
+		"deploy": "wrangler deploy",
+		"dev": "wrangler dev",
+		"start": "wrangler dev",
+		"cf-typegen": "wrangler types",
+		"type-check": "tsc --noEmit",
+		"test": "vitest run",
+		"test:watch": "vitest"
+	},
+	"dependencies": {
+		"@cloudflare/workers-oauth-provider": "^0.8.1",
+		"@modelcontextprotocol/server": "2.3.1",
+		"agents": "^0.29.0",
+		"entities": "^8.1.0",
+		"hono": "^4.12.27",
+		"just-pick": "^4.2.0",
+		"zod": "^4.4.3"
+	},
+	"devDependencies": {
+		"@cloudflare/vitest-plugin": "^1.4.7",
+		"@cloudflare/workers-types": "^5.20261023.1",
+		"typescript": "6.0.3",
+		"vitest": "^4.1.12",
+		"wrangler": "^4.105.0"
+	}
+}
