@@ -152,14 +152,30 @@ export async function sanitizeBody(
 	body: MessageBody,
 	options: UntrustedContext & { maxChars: number },
 ): Promise<string> {
-	const raw = body.text ?? (body.html ? await htmlToText(body.html) : "");
-	return wrapUntrusted(truncate(cleanText(raw), options.maxChars), options);
+	return wrapUntrusted(truncate(await cleanBody(body), options.maxChars), options);
+}
+
+/** SPEC §10 steps 1–4: the readable text of a message, plain part preferred. */
+export async function cleanBody(body: MessageBody): Promise<string> {
+	return cleanText(body.text ?? (body.html ? await htmlToText(body.html) : ""));
 }
 
 /**
- * Cleans a short single-line field: a Gmail snippet, or a header such as
- * Subject or From. Gmail snippets arrive entity-encoded.
+ * Cleans a short single-line header such as Subject or From. Not for Gmail's
+ * own snippets: Gmail builds those from raw text, hidden elements included.
  */
 export function sanitizeSnippet(snippet: string): string {
 	return cleanText(snippet).replace(/\s+/g, " ");
+}
+
+const SNIPPET_LENGTH = 200;
+
+/** A one-line preview of already-cleaned body text, cut to about 200 characters. */
+export function snippetFromText(text: string): string {
+	const flat = text.replace(/\s+/g, " ").trim();
+	if (flat.length <= SNIPPET_LENGTH) return flat;
+	let end = SNIPPET_LENGTH;
+	const last = flat.charCodeAt(end - 1);
+	if (last >= 0xd800 && last <= 0xdbff) end -= 1;
+	return `${flat.slice(0, end).trimEnd()}…`;
 }

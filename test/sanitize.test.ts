@@ -4,6 +4,7 @@ import {
 	htmlToText,
 	sanitizeBody,
 	sanitizeSnippet,
+	snippetFromText,
 	truncate,
 	wrapUntrusted,
 } from "../src/sanitize";
@@ -158,5 +159,27 @@ describe("sanitizeBody", () => {
 describe("sanitizeSnippet", () => {
 	it("decodes, strips invisible characters and flattens to one line", () => {
 		expect(sanitizeSnippet("Don&#39;t‮ miss\n\nthis   &amp; that")).toBe("Don't miss this & that");
+	});
+});
+
+describe("snippetFromText", () => {
+	it("flattens cleaned body text to one line", () => {
+		expect(snippetFromText("Hi Geo,\n\nYour results   are ready.")).toBe("Hi Geo, Your results are ready.");
+	});
+
+	it("leaves short text alone", () => {
+		expect(snippetFromText("x".repeat(200))).toBe("x".repeat(200));
+	});
+
+	it("cuts long text at 200 characters with an ellipsis", () => {
+		const out = snippetFromText(`${"word ".repeat(60)}end`);
+		expect(out.endsWith("…")).toBe(true);
+		expect(out.length).toBeLessThanOrEqual(201);
+		expect(out).not.toMatch(/\s…$/);
+	});
+
+	it("does not split a surrogate pair", () => {
+		const out = snippetFromText(`${"a".repeat(199)}😀tail`);
+		expect(out).toBe(`${"a".repeat(199)}…`);
 	});
 });

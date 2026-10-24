@@ -100,6 +100,12 @@ export function installFakeGmail() {
 			}
 		}
 
+		const messageGet = /^messages\/([^/]+)$/.exec(path);
+		if (request.method === "GET" && messageGet) {
+			const found = [...state.threads.values()].flat().find((m) => m.id === messageGet[1]);
+			return found ? json(found) : notFound();
+		}
+
 		const modify = /^threads\/([^/]+)\/modify$/.exec(path);
 		if (request.method === "POST" && modify) {
 			return state.threads.has(modify[1]) ? json({ id: modify[1] }) : notFound();

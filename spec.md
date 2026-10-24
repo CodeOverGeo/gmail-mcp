@@ -108,7 +108,7 @@ Returns `[{ alias, email, status: "ok" | "needs_relink" | "not_linked", link_url
 - `query`: Gmail search syntax, passed through unchanged.
 - `max_results`: 1–50.
 - Returns `{ threads: [{ thread_id, from, subject, date, snippet, unread, labels }], next_page_token }`.
-- Snippets are sanitized (§10).
+- Snippets are sanitized (§10). They are built from the latest message's sanitized body (about 200 characters), not taken from Gmail's `snippet` field: Gmail builds that from raw text, so it includes hidden elements.
 
 ### `get_thread(account, thread_id, max_chars_per_message = 8000)`
 - Returns the messages in order: `{ message_id, from, to, cc, date, subject, body, attachments: [{ filename, mime_type, size }] }`.

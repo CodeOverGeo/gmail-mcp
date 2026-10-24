@@ -14,7 +14,7 @@ import { GmailClient, type GmailClientOptions } from "./gmail-client";
 import { getLabels } from "./label-cache";
 import { resolveLabelChange } from "./labels";
 import { extractMessage } from "./message";
-import { cleanText, htmlToText, sanitizeSnippet, truncate, wrapUntrusted } from "./sanitize";
+import { cleanBody, sanitizeSnippet, snippetFromText, truncate, wrapUntrusted } from "./sanitize";
 import { kvKeys } from "./token-store";
 
 const FETCH_CONCURRENCY = 10;
@@ -107,7 +107,7 @@ export function createServer(env: Env, options: ServerOptions = {}): McpServer {
 		"search_threads",
 		{
 			title: "Search threads",
-			description: `Searches one inbox with Gmail search syntax (e.g. "from:alice newer_than:7d has:attachment") and returns matching threads' metadata and snippet. Use get_thread to read one. ${ONE_ACCOUNT} ${UNTRUSTED}`,
+			description: `Searches one inbox with Gmail search syntax (e.g. "from:alice newer_than:7d has:attachment") and returns matching threads' metadata and a short snippet of the latest message's visible text. Use get_thread to read one. ${ONE_ACCOUNT} ${UNTRUSTED}`,
 			inputSchema: z.object({
 				account,
 				query: z.string().max(2000).describe("Gmail search query, passed through unchanged."),
@@ -118,7 +118,7 @@ export function createServer(env: Env, options: ServerOptions = {}): McpServer {
 		},
 		async ({ account: alias, query, max_results, page_token }) =>
 			run("search_threads", alias, async (gmail) => {
-				const list = await gmail.get<{ threads?: { id: string; snippet?: string }[]; nextPageToken?: string }>("threads", {
+				const list = await gmail.get<{ threads?: { id: string }[]; nextPageToken?: string }>("threads", {
 					q: query,
 					maxResults: max_results,
 					pageToken: page_token,
@@ -126,16 +126,22 @@ export function createServer(env: Env, options: ServerOptions = {}): McpServer {
 				const found = list.threads ?? [];
 				if (found.length === 0) return { threads: [], next_page_token: list.nextPageToken ?? null };
 
-				const [threads, labels] = await Promise.all([
-					mapLimit(found, FETCH_CONCURRENCY, (t) =>
-						getThread(gmail, t.id, { format: "metadata", metadataHeaders: ["From", "Subject", "Date"] }),
-					),
+				const [results, labels] = await Promise.all([
+					mapLimit(found, FETCH_CONCURRENCY, async (t) => {
+						const thread = await getThread(gmail, t.id, { format: "metadata", metadataHeaders: ["From", "Subject", "Date"] });
+						// Gmail's own snippet is built from raw text, hidden elements included (SPEC §10),
+						// so the snippet comes from the sanitized body of the latest message instead.
+						const last = thread.messages?.at(-1);
+						const full = last ? await gmail.get<GmailMessage>(`messages/${last.id}`, { format: "full" }) : undefined;
+						const snippet = full ? snippetFromText(await cleanBody(extractMessage(full.payload ?? {}))) : "";
+						return { thread, snippet };
+					}),
 					getLabels(gmail, env, alias),
 				]);
 				const labelName = new Map(labels.map((l) => [l.id, l.type === "user" ? l.name : l.id]));
 
 				return {
-					threads: threads.map((thread, i) => {
+					threads: results.map(({ thread, snippet }) => {
 						const messages = thread.messages ?? [];
 						const last = messages.at(-1);
 						const labelIds = new Set(messages.flatMap((m) => m.labelIds ?? []));
@@ -144,7 +150,7 @@ export function createServer(env: Env, options: ServerOptions = {}): McpServer {
 							from: sanitizeSnippet((last && header(last, "From")) ?? ""),
 							subject: sanitizeSnippet((last && header(last, "Subject")) ?? ""),
 							date: last?.internalDate ? new Date(Number(last.internalDate)).toISOString() : null,
-							snippet: sanitizeSnippet(found[i].snippet ?? ""),
+							snippet,
 							unread: labelIds.has("UNREAD"),
 							labels: [...labelIds].map((id) => labelName.get(id) ?? id).sort(),
 						};
@@ -172,12 +178,7 @@ export function createServer(env: Env, options: ServerOptions = {}): McpServer {
 				const messages = thread.messages ?? [];
 
 				const parsed = messages.map((m) => extractMessage(m.payload ?? {}));
-				const bodies = await Promise.all(
-					parsed.map(async ({ text, html }) => {
-						const raw = text ?? (html ? await htmlToText(html) : "");
-						return truncate(cleanText(raw), max_chars_per_message);
-					}),
-				);
+				const bodies = await Promise.all(parsed.map(async (body) => truncate(await cleanBody(body), max_chars_per_message)));
 
 				// Keep the newest messages whole: shorten from the oldest until the total fits.
 				const truncatedIds: string[] = [];
