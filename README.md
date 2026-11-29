@@ -1,147 +1,68 @@
-# Model Context Protocol (MCP) Server + Google OAuth
+# Gmail Multi-Account MCP Server
 
-This is a [Model Context Protocol (MCP)](https://modelcontextprotocol.io/introduction) server that supports remote MCP connections, with Google OAuth built-in.
+A remote [Model Context Protocol (MCP)](https://modelcontextprotocol.io) server running on **Cloudflare Workers** that gives Claude isolated access to multiple Gmail inboxes: **search, read, label, and draft, never send**.
 
-You can deploy it to your own Cloudflare account, and after you create your own Google Cloud OAuth client app, you'll have a fully functional remote MCP server that you can build off. Users will be able to connect to your MCP server by signing in with their Google account.
+Built for day-to-day personal and professional inbox triage across desktop and mobile without granting an AI client unrestricted mail-sending, archiving, or cross-inbox access. See [spec.md](spec.md) for the full design and threat model.
 
-You can use this as a reference example for how to integrate other OAuth providers with an MCP server deployed to Cloudflare, using the [`workers-oauth-provider` library](https://github.com/cloudflare/workers-oauth-provider).
+## Key Security & Architecture Decisions
 
-The MCP server (powered by [Cloudflare Workers](https://developers.cloudflare.com/workers/)):
+- **Strict Per-Account Isolation:** Every MCP tool requires an explicit `account` alias (`"personal" | "professional"`). No tool operates across both accounts in a single call, and a revoked grant on one inbox degrades gracefully (`ACCOUNT_NEEDS_RELINK`) without blocking the other.
+- **Draft-Only, Non-Destructive Guardrails:**
+  - **No send path exists:** `drafts.send` and `messages.send` are never called anywhere in the codebase. `create_draft` writes threaded RFC 2822 replies (`In-Reply-To`, `References`, `Reply-To` precedence) into Gmail Drafts for human review.
+  - **No destructive label changes:** `modify_labels` rejects `TRASH`, `SPAM`, and removing `INBOX` (`LABEL_NOT_ALLOWED`) so mail cannot be silently archived or deleted.
+- **Prompt-Injection Sanitizer (`src/sanitize.ts`):** Email bodies and snippets are untrusted input. Before returning text to the model, the server:
+  1. Drops `<script>`, `<style>`, comments, `[hidden]` elements, and inline-styled hidden text (`display:none`, `visibility:hidden`, `opacity:0`, `font-size:0`, `max-height:0`).
+  2. Builds thread snippets from the sanitized body rather than Gmail's raw `snippet` field (which includes hidden DOM text).
+  3. Strips zero-width and bidirectional Unicode control characters (`U+200B` to `U+200F`, `U+202A` to `U+202E`, `U+2060` to `U+2069`, `U+FEFF`).
+  4. Wraps every message in `<untrusted_email account="..." message_id="...">...</untrusted_email>` while escaping literal closing tags.
+- **Two Separate OAuth Flows:**
+  1. **Client Login (`workers-oauth-provider`):** Authenticates the MCP client via Google (`openid email` only) against an email allowlist, returning a generic `403` that never reveals the allowlist.
+  2. **Per-Inbox Linking (`/link/:alias`):** Single-use 10-minute KV `state` token + strict ID-token email match against the configured address for that alias before storing anything.
+- **AES-256-GCM Token Encryption at Rest (`src/crypto.ts`):** Refresh tokens and short-lived cached access tokens are encrypted with Web Crypto (`AES-GCM`, 256-bit key in Worker secrets) before being written to Workers KV.
+- **Zero-Content Logging:** Observability redacts query strings (`redact_query_string: true`) and logs only timestamp, tool name, account alias, upstream HTTP status, duration, and error code.
 
-- Acts as OAuth _Server_ to your MCP clients
-- Acts as OAuth _Client_ to your _real_ OAuth server (in this case, Google)
+## MCP Tools
 
-> [!WARNING]
-> This is a demo template designed to help you get started quickly. While we have implemented several security controls, **you must implement all preventive and defense-in-depth security measures before deploying to production**. Please review our comprehensive security guide: [Securing MCP Servers](https://github.com/cloudflare/agents/blob/main/docs/securing-mcp-servers.md)
+| Tool | Purpose |
+|---|---|
+| `list_accounts` | Reports link health (`ok`, `needs_relink`, `not_linked`) and relink URL per inbox alias |
+| `search_threads` | Runs Gmail search queries and returns sanitized snippets, labels, and pagination tokens |
+| `get_thread` | Returns ordered, sanitized messages in a thread with attachment metadata (never attachment bytes) |
+| `find_awaiting_reply` | Filters recent inbox threads to real people awaiting a reply (excludes own replies, `List-Unsubscribe`, `Auto-Submitted`, and `noreply` senders; flags SES/SendGrid/Mailchimp transactional mail rather than dropping recruiters or clinics) |
+| `create_draft` | Creates a threaded reply draft or standalone draft in the selected account's Drafts folder |
+| `modify_labels` | Adds or removes user labels plus `STARRED`, `UNREAD`, and `IMPORTANT` |
 
-## Getting Started
+## Tech Stack
 
-Clone the repo & install dependencies: `npm install`
+- **Runtime:** Cloudflare Workers (stateless `createMcpHandler` via `agents` + `@modelcontextprotocol/server`, `hono`)
+- **Auth & Crypto:** `@cloudflare/workers-oauth-provider`, Web Crypto `AES-GCM`
+- **Validation:** `zod`
+- **Testing:** `vitest` + `@cloudflare/vitest-plugin` running inside the Workers runtime (`miniflare`)
 
-### For Production
-
-Create a new [Google Cloud OAuth App](https://cloud.google.com/iam/docs/workforce-manage-oauth-app):
-
-- For the Homepage URL, specify `https://mcp-google-oauth.<your-subdomain>.workers.dev`
-- For the Authorization callback URL, specify `https://mcp-google-oauth.<your-subdomain>.workers.dev/callback`
-- Note your Client ID and generate a Client secret.
-- Set secrets via Wrangler
+## Local Development & Testing
 
 ```bash
-wrangler secret put GOOGLE_CLIENT_ID
-wrangler secret put GOOGLE_CLIENT_SECRET
-wrangler secret put COOKIE_ENCRYPTION_KEY # add any random string here e.g. openssl rand -hex 32
-wrangler secret put HOSTED_DOMAIN # optional: use this when restrict google account domain
+npm ci
+npm test             # Run Vitest suite in the Cloudflare Workers runtime
+npm run type-check   # TypeScript strict check
+npm run cf-typegen   # Regenerate worker-configuration.d.ts from wrangler.jsonc
+npm run dev          # Start local Worker on http://localhost:8788
 ```
 
-#### Set up a KV namespace
+## Deploying Your Own Instance
 
-- Create the KV namespace:
-  `wrangler kv:namespace create "OAUTH_KV"`
-- Update the Wrangler file with the KV ID
+`wrangler.jsonc` ships with placeholder emails (`alex.personal@example.com`, `alex.work@example.com`), domain (`mcp.example.com`), and KV namespace IDs. Keep your real deployment settings in a gitignored `wrangler.local.jsonc`:
 
-#### Deploy & Test
-
-Deploy the MCP server to make it available on your workers.dev domain
-` wrangler deploy`
-
-Test the remote server using [Inspector](https://modelcontextprotocol.io/docs/tools/inspector):
-
-```
-npx @modelcontextprotocol/inspector@latest
-```
-
-Enter `https://mcp-google-oauth.<your-subdomain>.workers.dev/mcp` and hit connect. Once you go through the authentication flow, you'll see the Tools working:
-
-<img width="640" alt="image" src="https://github.com/user-attachments/assets/7973f392-0a9d-4712-b679-6dd23f824287" />
-
-You now have a remote MCP server deployed!
-
-### Access Control
-
-This MCP server uses Google Cloud OAuth for authentication. All authenticated Google users can access basic tools like "add". When you restrict users with hosted domain, set `HOSTED_DOMAIN` env.
-
-### Access the remote MCP server from Claude Desktop
-
-Open Claude Desktop and navigate to Settings -> Developer -> Edit Config. This opens the configuration file that controls which MCP servers Claude can access.
-
-Replace the content with the following configuration. Once you restart Claude Desktop, a browser window will open showing your OAuth login page. Complete the authentication flow to grant Claude access to your MCP server. After you grant access, the tools will become available for you to use.
-
-```
-{
-  "mcpServers": {
-    "math": {
-      "command": "npx",
-      "args": [
-        "mcp-remote",
-        "https://mcp-google-oauth.<your-subdomain>.workers.dev/mcp"
-      ]
-    }
-  }
-}
-```
-
-Once the Tools (under 🔨) show up in the interface, you can ask Claude to use them. For example: "Could you use the math tool to add 23 and 19?". Claude should invoke the tool and show the result generated by the MCP server.
-
-### For Local Development
-
-If you'd like to iterate and test your MCP server, you can do so in local development. This will require you to create another OAuth App on Google Cloud:
-
-- For the Homepage URL, specify `http://localhost:8788`
-- For the Authorization callback URL, specify `http://localhost:8788/callback`
-- Note your Client ID and generate a Client secret.
-- Create a `.dev.vars` file in your project root with:
-
-```
-GOOGLE_CLIENT_ID=your_development_google_cloud_oauth_client_id
-GOOGLE_CLIENT_SECRET=your_development_google_cloud_oauth_client_secret
-```
-
-#### Develop & Test
-
-Run the server locally to make it available at `http://localhost:8788`
-`wrangler dev`
-
-To test the local server, enter `http://localhost:8788/mcp` into Inspector and hit connect. Once you follow the prompts, you'll be able to "List Tools".
-
-#### Using Claude and other MCP Clients
-
-When using Claude to connect to your remote MCP server, you may see some error messages. This is because Claude Desktop doesn't yet support remote MCP servers, so it sometimes gets confused. To verify whether the MCP server is connected, hover over the 🔨 icon in the bottom right corner of Claude's interface. You should see your tools available there.
-
-#### Using Cursor and other MCP Clients
-
-To connect Cursor with your MCP server, choose `Type`: "Command" and in the `Command` field, combine the command and args fields into one (e.g. `npx mcp-remote https://<your-worker-name>.<your-subdomain>.workers.dev/mcp`).
-
-If your Cursor version does not support remote servers with authentication, use `mcp-remote` as a STDIO server instead.
-
-You can connect your MCP server to other MCP clients like Windsurf by opening the client's configuration file, adding the same JSON that was used for the Claude setup, and restarting the MCP client.
-
-## How does it work?
-
-#### OAuth Provider
-
-The OAuth Provider library serves as a complete OAuth 2.1 server implementation for Cloudflare Workers. It handles the complexities of the OAuth flow, including token issuance, validation, and management. In this project, it plays the dual role of:
-
-- Authenticating MCP clients that connect to your server
-- Managing the connection to Google Cloud's OAuth services
-- Securely storing tokens and authentication state in KV storage
-
-#### createMcpHandler
-
-`createMcpHandler` from `agents/mcp/server` serves an MCP SDK v2 `McpServer` from a Worker. It is stateless: each request builds a fresh server, so there are no sessions or Durable Objects to manage. It provides:
-
-- Access to authenticated user information via `getMcpAuthContext()`
-- Support for conditional tool availability based on user identity
-
-#### MCP Remote
-
-The MCP Remote library enables your server to expose tools that can be invoked by MCP clients like the Inspector. It:
-
-- Defines the protocol for communication between clients and your server
-- Provides a structured way to define tools
-- Handles serialization and deserialization of requests and responses
-- Serves the Streamable HTTP transport at `/mcp`
-
-## Transport
-
-The server serves the Streamable HTTP transport at `/mcp`. It does not serve the deprecated SSE transport.
+1. Copy `wrangler.jsonc` to `wrangler.local.jsonc` (already in `.gitignore`) and fill in your KV namespace IDs (`OAUTH_KV`, `TOKENS_KV`), custom domain, `PUBLIC_BASE_URL`, `ALLOWED_LOGIN_EMAILS`, and `ACCOUNTS`.
+2. Provision Google OAuth credentials (`openid`, `email`, `https://www.googleapis.com/auth/gmail.modify`) and set Worker secrets:
+   ```bash
+   npx wrangler secret put GOOGLE_CLIENT_ID -c wrangler.local.jsonc
+   npx wrangler secret put GOOGLE_CLIENT_SECRET -c wrangler.local.jsonc
+   npx wrangler secret put COOKIE_ENCRYPTION_KEY -c wrangler.local.jsonc
+   npx wrangler secret put TOKEN_ENCRYPTION_KEY -c wrangler.local.jsonc
+   ```
+3. Deploy with your local config:
+   ```bash
+   npm run deploy:local
+   ```
+4. Visit `/link/personal` and `/link/professional` to authorize each inbox, then connect Claude to `https://<your-domain>/mcp`.
