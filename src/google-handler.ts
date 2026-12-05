@@ -70,7 +70,7 @@ app.post("/authorize", async (c) => {
 		const formData = await c.req.raw.formData();
 
 		// Validate CSRF token
-		validateCSRFToken(formData, c.req.raw);
+		const { clearCookie: clearCsrfCookie } = validateCSRFToken(formData, c.req.raw);
 
 		// Extract state from form data
 		const encodedState = formData.get("state");
@@ -100,12 +100,13 @@ app.post("/authorize", async (c) => {
 		const { stateToken } = await createOAuthState(state.oauthReqInfo, c.env.OAUTH_KV);
 		const { setCookie: sessionBindingCookie } = await bindStateToSession(stateToken);
 
-		// Set both cookies: approved client list + session binding
+		// Set cookies: clear one-time CSRF token + approved client list + session binding
 		const headers = new Headers();
+		headers.append("Set-Cookie", clearCsrfCookie);
 		headers.append("Set-Cookie", approvedClientCookie);
 		headers.append("Set-Cookie", sessionBindingCookie);
 
-		return redirectToGoogle(c.req.raw, c.env, stateToken, Object.fromEntries(headers));
+		return redirectToGoogle(c.req.raw, c.env, stateToken, headers);
 	} catch (error: any) {
 		if (error instanceof OAuthError) {
 			return error.toResponse();
@@ -119,20 +120,22 @@ async function redirectToGoogle(
 	request: Request,
 	env: Env,
 	stateToken: string,
-	headers: Record<string, string> = {},
+	headers: HeadersInit = {},
 ) {
+	const responseHeaders = new Headers(headers);
+	responseHeaders.set(
+		"location",
+		getUpstreamAuthorizeUrl({
+			clientId: env.GOOGLE_CLIENT_ID,
+			redirectUri: new URL("/callback", request.url).href,
+			// Login only proves who is signing in; Gmail access is granted per inbox via /link.
+			scope: "openid email",
+			state: stateToken,
+			upstreamUrl: GOOGLE_AUTHORIZE_URL,
+		}),
+	);
 	return new Response(null, {
-		headers: {
-			...headers,
-			location: getUpstreamAuthorizeUrl({
-				clientId: env.GOOGLE_CLIENT_ID,
-				redirectUri: new URL("/callback", request.url).href,
-				// Login only proves who is signing in; Gmail access is granted per inbox via /link.
-				scope: "openid email",
-				state: stateToken,
-				upstreamUrl: GOOGLE_AUTHORIZE_URL,
-			}),
-		},
+		headers: responseHeaders,
 		status: 302,
 	});
 }

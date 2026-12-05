@@ -222,6 +222,25 @@ describe("search_threads", () => {
 		expect(result.data.note).toMatch(/1 of 3/);
 	});
 
+	it("returns GMAIL_RATE_LIMITED when 0 threads succeed", async () => {
+		gmail.listResults.set("all-limited", { threads: [{ id: "t1", snippet: "" }] });
+		gmail.rateLimitedThreads.add("t1");
+
+		const result = await call("search_threads", { account: "personal", query: "all-limited" });
+
+		expect(result.isError).toBe(true);
+		expect(result.data.code).toBe("GMAIL_RATE_LIMITED");
+	});
+
+	it("propagates non-rate-limit errors thrown while fetching threads", async () => {
+		gmail.listResults.set("missing", { threads: [{ id: "does-not-exist", snippet: "" }] });
+
+		const result = await call("search_threads", { account: "personal", query: "missing" });
+
+		expect(result.isError).toBe(true);
+		expect(result.data.code).toBe("NOT_FOUND");
+	});
+
 	it("forwards the page token", async () => {
 		await call("search_threads", { account: "personal", query: "x", page_token: "page-2" });
 		expect(gmail.requests.find((r) => r.path === "threads")!.params.get("pageToken")).toBe("page-2");
@@ -531,6 +550,13 @@ describe("create_draft", () => {
 
 	it("reports a missing reply thread as NOT_FOUND", async () => {
 		const result = await call("create_draft", { account: "personal", reply_to_thread_id: "nope", body: "x" });
+		expect(result.data.code).toBe("NOT_FOUND");
+	});
+
+	it("reports a reply thread with an empty messages array as NOT_FOUND", async () => {
+		gmail.threads.set("empty-thread", []);
+		const result = await call("create_draft", { account: "personal", reply_to_thread_id: "empty-thread", body: "x" });
+		expect(result.isError).toBe(true);
 		expect(result.data.code).toBe("NOT_FOUND");
 	});
 

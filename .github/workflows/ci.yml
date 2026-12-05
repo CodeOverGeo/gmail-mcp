@@ -39,4 +39,4 @@ jobs:
       # Runs in the Workers runtime via @cloudflare/vitest-plugin. Secrets are
       # test stand-ins from vitest.config.mts; no real credentials are needed.
       - name: Test
-        run: npm test
+        run: npm run test:coverage

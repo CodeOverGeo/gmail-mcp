@@ -231,4 +231,24 @@ describe("GET /link/callback", () => {
 		const response = await get(`/link/callback?state=${state}&error=%3Cscript%3Ealert(1)%3C/script%3E`);
 		expect(await response.text()).not.toContain("<script>");
 	});
+
+	it("returns 502 and stores nothing when upstream token exchange fails", async () => {
+		const state = await startLink("personal");
+		vi.spyOn(console, "log").mockImplementation(() => {});
+		vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response("upstream error", { status: 500 }));
+
+		const response = await get(`/link/callback?state=${state}&code=auth-code`);
+		expect(response.status).toBe(502);
+		expect(await env.TOKENS_KV.get("gmail:personal")).toBeNull();
+	});
+
+	it("rejects stored state referencing an alias removed from ACCOUNTS", async () => {
+		const state = "c".repeat(64);
+		await putState(state, "removed-alias", Date.now());
+		const fetchSpy = mockGoogleToken(tokenResponse());
+
+		const response = await get(`/link/callback?state=${state}&code=auth-code`);
+		expect(response.status).toBe(400);
+		expect(fetchSpy).not.toHaveBeenCalled();
+	});
 });
