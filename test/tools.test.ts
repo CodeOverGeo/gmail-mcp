@@ -71,7 +71,7 @@ afterEach(async () => {
 });
 
 describe("tool registry", () => {
-	it("registers the six tools, each warning that email content is untrusted", async () => {
+	it("registers the seven tools, each warning that email content is untrusted", async () => {
 		const { tools } = await client.listTools();
 		expect(tools.map((t) => t.name).sort()).toEqual([
 			"create_draft",
@@ -80,6 +80,7 @@ describe("tool registry", () => {
 			"list_accounts",
 			"modify_labels",
 			"search_threads",
+			"update_draft",
 		]);
 		for (const tool of tools) {
 			expect(tool.description).toMatch(/untrusted/i);
@@ -542,6 +543,196 @@ describe("create_draft", () => {
 	it("says in its description that a new email needs an explicitly named account", async () => {
 		const { tools } = await client.listTools();
 		expect(tools.find((t) => t.name === "create_draft")!.description).toMatch(/explicitly/i);
+	});
+
+	it("attaches Google Drive PDF files and appends .pdf when missing", async () => {
+		const pdfBytes = new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x2d, 0x31, 0x2e, 0x37]);
+		gmail.driveFiles.set("file-pdf-1", {
+			name: "Cubby sheet prescription",
+			mimeType: "application/pdf",
+			bytes: pdfBytes,
+		});
+
+		const result = await call("create_draft", {
+			account: "personal",
+			reply_to_thread_id: "t1",
+			body: "Attached is the prescription.",
+			drive_file_ids: ["file-pdf-1"],
+		});
+
+		expect(result.isError).toBe(false);
+		expect(result.data).toEqual({
+			draft_id: "r-draft-1",
+			thread_id: "t1",
+			gmail_url: "https://mail.google.com/mail/u/alex.personal@example.com/#drafts?compose=m-draft-1",
+			attachments: [
+				{
+					file_id: "file-pdf-1",
+					filename: "Cubby sheet prescription.pdf",
+					mime_type: "application/pdf",
+					size: pdfBytes.byteLength,
+				},
+			],
+		});
+		const post = gmail.requests.find((r) => r.method === "POST" && r.path === "drafts")!;
+		const raw = fromB64url((post.body as { message: { raw: string } }).message.raw);
+		expect(raw).toContain("Content-Type: multipart/mixed;");
+		expect(raw).toContain('filename="Cubby sheet prescription.pdf"');
+		expect(raw).toContain("JVBERi0xLjc");
+	});
+
+	it("exports native Google Workspace Docs as PDF attachments", async () => {
+		const exportedPdf = new Uint8Array([0x25, 0x50, 0x44, 0x46]);
+		gmail.driveFiles.set("doc-1", {
+			name: "Care Plan",
+			mimeType: "application/vnd.google-apps.document",
+			bytes: exportedPdf,
+		});
+
+		const result = await call("create_draft", {
+			account: "personal",
+			reply_to_thread_id: "t1",
+			body: "See attached care plan.",
+			drive_file_ids: ["doc-1"],
+		});
+
+		expect(result.isError).toBe(false);
+		expect(result.data.attachments).toEqual([
+			{ file_id: "doc-1", filename: "Care Plan.pdf", mime_type: "application/pdf", size: 4 },
+		]);
+		expect(gmail.driveRequests.some((r) => r.path === "files/doc-1/export" && r.params.get("mimeType") === "application/pdf")).toBe(true);
+	});
+
+	it("rejects Drive folders and oversized files without creating a draft", async () => {
+		gmail.driveFiles.set("folder-1", {
+			name: "Medical",
+			mimeType: "application/vnd.google-apps.folder",
+			bytes: new Uint8Array(),
+		});
+		const folderResult = await call("create_draft", {
+			account: "personal",
+			reply_to_thread_id: "t1",
+			body: "x",
+			drive_file_ids: ["folder-1"],
+		});
+		expect(folderResult.isError).toBe(true);
+		expect(folderResult.data).toMatchObject({ code: "INVALID_INPUT", account: "personal" });
+
+		gmail.driveFiles.set("big-1", {
+			name: "scan.pdf",
+			mimeType: "application/pdf",
+			bytes: new Uint8Array([1]),
+			size: String(6 * 1024 * 1024),
+		});
+		const bigResult = await call("create_draft", {
+			account: "personal",
+			reply_to_thread_id: "t1",
+			body: "x",
+			drive_file_ids: ["big-1"],
+		});
+		expect(bigResult.isError).toBe(true);
+		expect(bigResult.data).toMatchObject({ code: "INVALID_INPUT", account: "personal" });
+		expect(gmail.requests.filter((r) => r.path === "drafts")).toHaveLength(0);
+	});
+
+	it("returns ACCOUNT_NEEDS_RELINK on missing Drive scope without breaking normal Gmail calls", async () => {
+		gmail.driveError = {
+			status: 403,
+			body: { error: { code: 403, errors: [{ reason: "insufficientPermissions" }] } },
+		};
+
+		const result = await call("create_draft", {
+			account: "personal",
+			reply_to_thread_id: "t1",
+			body: "x",
+			drive_file_ids: ["file-1"],
+		});
+
+		expect(result.isError).toBe(true);
+		expect(result.data).toMatchObject({
+			code: "ACCOUNT_NEEDS_RELINK",
+			account: "personal",
+			relink_url: "https://mcp.example.com/link/personal",
+		});
+
+		// Subsequent Gmail-only calls must still succeed (inbox was not marked broken in KV).
+		gmail.driveError = null;
+		const plain = await call("create_draft", { account: "personal", reply_to_thread_id: "t1", body: "x" });
+		expect(plain.isError).toBe(false);
+	});
+});
+
+describe("update_draft", () => {
+	beforeEach(() => {
+		gmail.drafts.set(
+			"r-existing",
+			message("t1", {
+				id: "m-draft-old",
+				headers: {
+					To: "front@clinic.example",
+					Subject: "Re: Appointment",
+					"In-Reply-To": "<abc@clinic.example>",
+					References: "<abc@clinic.example>",
+				},
+				text: "Existing draft body.",
+			}),
+		);
+	});
+
+	it("attaches Drive files to an existing draft while preserving headers, thread, and body", async () => {
+		const pdfBytes = new Uint8Array([0x25, 0x50, 0x44, 0x46]);
+		gmail.driveFiles.set("rx-1", { name: "Prescription", mimeType: "application/pdf", bytes: pdfBytes });
+
+		const result = await call("update_draft", {
+			account: "personal",
+			draft_id: "r-existing",
+			drive_file_ids: ["rx-1"],
+		});
+
+		expect(result.isError).toBe(false);
+		expect(result.data).toEqual({
+			draft_id: "r-existing",
+			thread_id: "t1",
+			gmail_url: "https://mail.google.com/mail/u/alex.personal@example.com/#drafts?compose=m-draft-updated",
+			attachments: [{ file_id: "rx-1", filename: "Prescription.pdf", mime_type: "application/pdf", size: 4 }],
+		});
+
+		const put = gmail.requests.find((r) => r.method === "PUT" && r.path === "drafts/r-existing")!;
+		const body = put.body as { message: { raw: string; threadId: string } };
+		expect(body.message.threadId).toBe("t1");
+		const raw = fromB64url(body.message.raw);
+		expect(raw).toContain("To: front@clinic.example\r\n");
+		expect(raw).toContain("Subject: Re: Appointment\r\n");
+		expect(raw).toContain("In-Reply-To: <abc@clinic.example>\r\n");
+		expect(raw).toContain('filename="Prescription.pdf"');
+		expect(raw).toContain(btoa("Existing draft body."));
+	});
+
+	it("allows updating body and recipients without attachments", async () => {
+		const result = await call("update_draft", {
+			account: "personal",
+			draft_id: "r-existing",
+			body: "Updated body.",
+			cc: "billing@clinic.example",
+		});
+
+		expect(result.isError).toBe(false);
+		expect(result.data.attachments).toBeUndefined();
+		const put = gmail.requests.find((r) => r.method === "PUT" && r.path === "drafts/r-existing")!;
+		const raw = fromB64url((put.body as { message: { raw: string } }).message.raw);
+		expect(raw).toContain("Cc: billing@clinic.example\r\n");
+		expect(raw).toContain(btoa("Updated body."));
+	});
+
+	it("reports a missing draft as NOT_FOUND", async () => {
+		const result = await call("update_draft", { account: "personal", draft_id: "r-missing", body: "x" });
+		expect(result.isError).toBe(true);
+		expect(result.data).toMatchObject({ code: "NOT_FOUND", account: "personal" });
+	});
+
+	it("never calls a send endpoint", async () => {
+		await call("update_draft", { account: "personal", draft_id: "r-existing", body: "Updated." });
+		expect(gmail.requests.some((r) => r.path.split("/").includes("send"))).toBe(false);
 	});
 });
 

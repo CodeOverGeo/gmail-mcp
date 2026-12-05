@@ -7,6 +7,7 @@ import { fakeIdToken } from "./helpers";
 
 const BASE = "https://mcp.example.com";
 const GMAIL_MODIFY = "https://www.googleapis.com/auth/gmail.modify";
+const DRIVE_READONLY = "https://www.googleapis.com/auth/drive.readonly";
 
 type TokenResponse = Record<string, unknown>;
 
@@ -67,7 +68,7 @@ describe("GET /link/:alias", () => {
 			client_id: "test-client-id.apps.googleusercontent.com",
 			redirect_uri: `${BASE}/link/callback`,
 			response_type: "code",
-			scope: `openid email ${GMAIL_MODIFY}`,
+			scope: `openid email ${GMAIL_MODIFY} ${DRIVE_READONLY}`,
 			access_type: "offline",
 			prompt: "consent",
 			include_granted_scopes: "false",

@@ -7,7 +7,8 @@ import { z } from "zod";
 import { parseAccounts } from "./accounts";
 import { awaitingReplyQuery, filterAwaitingReply, METADATA_HEADERS } from "./awaiting-reply";
 import { mapLimit } from "./concurrency";
-import { buildDraft } from "./draft";
+import { buildDraft, buildUpdatedDraft } from "./draft";
+import { fetchDriveAttachments, MAX_ATTACHMENTS } from "./drive";
 import { ToolError } from "./errors";
 import { type GmailMessage, type GmailThread, header } from "./gmail";
 import { GmailClient, type GmailClientOptions } from "./gmail-client";
@@ -34,6 +35,19 @@ const threadId = z
 	.string()
 	.regex(/^[A-Za-z0-9_-]{1,128}$/, "Not a Gmail thread ID")
 	.describe("Gmail thread ID, as returned by search_threads or find_awaiting_reply.");
+const draftId = z
+	.string()
+	.regex(/^[A-Za-z0-9_-]{1,128}$/, "Not a Gmail draft ID")
+	.describe("Gmail draft ID, as returned by create_draft.");
+const driveFileId = z
+	.string()
+	.regex(/^[A-Za-z0-9_-]{1,256}$/, "Not a Google Drive file ID")
+	.describe("Google Drive file ID (the segment after /d/ in a drive.google.com URL).");
+const driveFileIds = z
+	.array(driveFileId)
+	.max(MAX_ATTACHMENTS)
+	.optional()
+	.describe("Optional Google Drive file IDs from the same account to attach (max 10 files, 5 MB total; Google Docs/Sheets/Slides are exported as PDF).");
 const labelNames = z.array(z.string().min(1).max(225)).max(20).default([]);
 
 /**
@@ -298,7 +312,7 @@ export function createServer(env: Env, options: ServerOptions = {}): McpServer {
 		"create_draft",
 		{
 			title: "Create a draft",
-			description: `Creates a Gmail draft; it never sends anything. With reply_to_thread_id, drafts a threaded reply in that thread's account (to defaults to the last message's Reply-To or From; the subject is always "Re: <original>"). Without it, drafts a new email and needs to and subject; only do this in an account the user explicitly named, never a guessed one. Plain text only. ${UNTRUSTED}`,
+			description: `Creates a Gmail draft; it never sends anything. With reply_to_thread_id, drafts a threaded reply in that thread's account (to defaults to the last message's Reply-To or From; the subject is always "Re: <original>"). Without it, drafts a new email and needs to and subject; only do this in an account the user explicitly named, never a guessed one. Plain-text body, with optional Google Drive file attachments from the same account. ${UNTRUSTED}`,
 			inputSchema: z.object({
 				account,
 				body: z.string().min(1).max(100_000).describe("Plain-text message body."),
@@ -306,11 +320,16 @@ export function createServer(env: Env, options: ServerOptions = {}): McpServer {
 				to: z.string().max(2000).optional(),
 				cc: z.string().max(2000).optional(),
 				subject: z.string().max(998).optional().describe("New emails only."),
+				drive_file_ids: driveFileIds,
 			}),
 			annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
 		},
-		async ({ account: alias, body, reply_to_thread_id, to, cc, subject }) =>
+		async ({ account: alias, body, reply_to_thread_id, to, cc, subject, drive_file_ids }) =>
 			run("create_draft", alias, async (gmail) => {
+				if (!reply_to_thread_id && (!to?.trim() || !subject?.trim())) {
+					throw new ToolError("INVALID_INPUT", "A new email needs both `to` and `subject`.", { account: alias });
+				}
+
 				let replyTo: GmailMessage | undefined;
 				if (reply_to_thread_id) {
 					const thread = await getThread(gmail, reply_to_thread_id, {
@@ -324,10 +343,12 @@ export function createServer(env: Env, options: ServerOptions = {}): McpServer {
 				}
 
 				let draft: ReturnType<typeof buildDraft>;
+				let attachments: Awaited<ReturnType<typeof fetchDriveAttachments>> = [];
 				try {
-					draft = buildDraft({ body, to, cc, subject }, replyTo);
+					attachments = drive_file_ids?.length ? await fetchDriveAttachments(gmail, drive_file_ids) : [];
+					draft = buildDraft({ body, to, cc, subject, attachments }, replyTo);
 				} catch (error) {
-					if (error instanceof ToolError) throw new ToolError(error.code, error.message, { account: alias });
+					if (error instanceof ToolError) throw new ToolError(error.code, error.message, { account: alias, ...error.details });
 					throw error;
 				}
 
@@ -338,6 +359,76 @@ export function createServer(env: Env, options: ServerOptions = {}): McpServer {
 					draft_id: created.id,
 					thread_id: created.message.threadId,
 					gmail_url: `https://mail.google.com/mail/u/${accounts[alias]}/#drafts?compose=${created.message.id}`,
+					...(attachments.length > 0
+						? {
+								attachments: attachments.map((a) => ({
+									file_id: a.fileId,
+									filename: a.filename,
+									mime_type: a.mimeType,
+									size: a.bytes.byteLength,
+								})),
+							}
+						: {}),
+				};
+			}),
+	);
+
+	server.registerTool(
+		"update_draft",
+		{
+			title: "Update a draft",
+			description: `Updates an existing Gmail draft; it never sends anything. Preserves the draft's thread linkage, reply headers, recipients, subject, and body unless overridden. Passing drive_file_ids attaches those Google Drive files from the same account (replacing any previous attachments on the draft). ${ONE_ACCOUNT} ${UNTRUSTED}`,
+			inputSchema: z.object({
+				account,
+				draft_id: draftId,
+				body: z.string().min(1).max(100_000).optional().describe("Replacement plain-text body. Omit to keep the existing draft body."),
+				to: z.string().max(2000).optional().describe("Replacement To header. Omit to keep the existing recipient."),
+				cc: z.string().max(2000).optional().describe("Replacement Cc header. Pass empty string to clear, or omit to keep existing."),
+				subject: z.string().max(998).optional().describe("Replacement subject. Omit to keep the existing subject."),
+				drive_file_ids: driveFileIds,
+			}),
+			annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
+		},
+		async ({ account: alias, draft_id, body, to, cc, subject, drive_file_ids }) =>
+			run("update_draft", alias, async (gmail) => {
+				const existing = await gmail.get<{ id: string; message?: GmailMessage }>(`drafts/${draft_id}`, { format: "full" });
+				if (!existing.message) {
+					throw new ToolError("NOT_FOUND", "That draft has no message content.", { account: alias });
+				}
+
+				let existingBody = "";
+				if (body === undefined) {
+					const extracted = extractMessage(existing.message.payload ?? {});
+					existingBody = extracted.text !== undefined ? extracted.text : await cleanBody(extracted);
+				}
+
+				let draft: ReturnType<typeof buildUpdatedDraft>;
+				let attachments: Awaited<ReturnType<typeof fetchDriveAttachments>> = [];
+				try {
+					attachments = drive_file_ids?.length ? await fetchDriveAttachments(gmail, drive_file_ids) : [];
+					draft = buildUpdatedDraft({ body, to, cc, subject, attachments }, existing.message, existingBody);
+				} catch (error) {
+					if (error instanceof ToolError) throw new ToolError(error.code, error.message, { account: alias, ...error.details });
+					throw error;
+				}
+
+				const updated = await gmail.put<{ id: string; message: { id: string; threadId: string } }>(`drafts/${draft_id}`, {
+					message: { raw: draft.raw, threadId: draft.threadId },
+				});
+				return {
+					draft_id: updated.id,
+					thread_id: updated.message.threadId,
+					gmail_url: `https://mail.google.com/mail/u/${accounts[alias]}/#drafts?compose=${updated.message.id}`,
+					...(attachments.length > 0
+						? {
+								attachments: attachments.map((a) => ({
+									file_id: a.fileId,
+									filename: a.filename,
+									mime_type: a.mimeType,
+									size: a.bytes.byteLength,
+								})),
+							}
+						: {}),
 				};
 			}),
 	);
