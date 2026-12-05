@@ -3,6 +3,7 @@ import type { GmailMessage, GmailPart } from "../src/gmail";
 import type { GmailLabel } from "../src/labels";
 
 const GMAIL = "https://gmail.googleapis.com/gmail/v1/users/me/";
+const DRIVE = "https://www.googleapis.com/drive/v3/";
 
 export function b64url(text: string): string {
 	return btoa(String.fromCharCode(...new TextEncoder().encode(text)))
@@ -48,17 +49,28 @@ export function message(threadId: string, spec: MessageSpec): GmailMessage {
 
 export type FakeGmail = ReturnType<typeof installFakeGmail>;
 
+export type FakeDriveFile = {
+	name: string;
+	mimeType: string;
+	bytes: Uint8Array;
+	size?: string;
+};
+
 /**
- * Stands in for Google's token endpoint and the Gmail API. Records every
- * request; any URL it doesn't know fails the test.
+ * Stands in for Google's token endpoint, the Gmail API, and the Google Drive API.
+ * Records every request; any URL it doesn't know fails the test.
  */
 export function installFakeGmail() {
 	const state = {
 		labels: [] as GmailLabel[],
 		threads: new Map<string, GmailMessage[]>(),
+		drafts: new Map<string, GmailMessage>(),
+		driveFiles: new Map<string, FakeDriveFile>(),
+		driveError: null as { status: number; body: unknown; headers?: Record<string, string> } | null,
 		/** Results for threads.list, keyed by the exact `q`. */
 		listResults: new Map<string, { threads: { id: string; snippet: string }[]; nextPageToken?: string }>(),
 		requests: [] as { method: string; path: string; params: URLSearchParams; body?: unknown }[],
+		driveRequests: [] as { method: string; path: string; params: URLSearchParams }[],
 		inFlight: 0,
 		peakInFlight: 0,
 		threadGetDelayMs: 0,
@@ -76,10 +88,42 @@ export function installFakeGmail() {
 		if (request.url === "https://oauth2.googleapis.com/token") {
 			return json({ access_token: "ya29.test", expires_in: 3599 });
 		}
+
+		if (request.url.startsWith(DRIVE)) {
+			const path = url.pathname.slice("/drive/v3/".length);
+			state.driveRequests.push({ method: request.method, path, params: url.searchParams });
+			if (state.driveError) {
+				return new Response(JSON.stringify(state.driveError.body), {
+					status: state.driveError.status,
+					headers: { "Content-Type": "application/json", ...state.driveError.headers },
+				});
+			}
+			const exportMatch = /^files\/([^/]+)\/export$/.exec(path);
+			if (request.method === "GET" && exportMatch) {
+				const file = state.driveFiles.get(exportMatch[1]);
+				return file ? new Response(file.bytes, { status: 200, headers: { "Content-Type": "application/pdf" } }) : notFound();
+			}
+			const fileMatch = /^files\/([^/]+)$/.exec(path);
+			if (request.method === "GET" && fileMatch) {
+				const file = state.driveFiles.get(fileMatch[1]);
+				if (!file) return notFound();
+				if (url.searchParams.get("alt") === "media") {
+					return new Response(file.bytes, { status: 200, headers: { "Content-Type": file.mimeType } });
+				}
+				return json({
+					id: fileMatch[1],
+					name: file.name,
+					mimeType: file.mimeType,
+					size: file.size ?? String(file.bytes.byteLength),
+				});
+			}
+			throw new Error(`fake Drive has no route for ${request.method} ${path}`);
+		}
+
 		if (!request.url.startsWith(GMAIL)) throw new Error(`unexpected fetch: ${request.url}`);
 
 		const path = url.pathname.slice("/gmail/v1/users/me/".length);
-		const body = request.method === "POST" ? await request.json() : undefined;
+		const body = request.method === "POST" || request.method === "PUT" ? await request.json() : undefined;
 		state.requests.push({ method: request.method, path, params: url.searchParams, body });
 
 		if (request.method === "GET" && path === "labels") return json({ labels: state.labels });
@@ -119,6 +163,17 @@ export function installFakeGmail() {
 		if (request.method === "POST" && path === "drafts") {
 			const draft = body as { message: { threadId?: string } };
 			return json({ id: "r-draft-1", message: { id: "m-draft-1", threadId: draft.message.threadId ?? "t-new" } });
+		}
+
+		const draftGet = /^drafts\/([^/]+)$/.exec(path);
+		if (request.method === "GET" && draftGet) {
+			const existing = state.drafts.get(draftGet[1]);
+			return existing ? json({ id: draftGet[1], message: existing }) : notFound();
+		}
+		if (request.method === "PUT" && draftGet) {
+			if (!state.drafts.has(draftGet[1])) return notFound();
+			const draft = body as { message: { threadId?: string } };
+			return json({ id: draftGet[1], message: { id: "m-draft-updated", threadId: draft.message.threadId ?? "t-new" } });
 		}
 
 		throw new Error(`fake Gmail has no route for ${request.method} ${path}`);

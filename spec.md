@@ -76,7 +76,7 @@ There are two independent flows. Keep them separate in code.
 - `GET /link/:alias`, where `alias ∈ {personal, professional}`; otherwise 404.
 - Generate a random `state` and store `{alias, created_at}` in KV with a 10-minute TTL.
 - Redirect to Google with:
-  - scopes: `openid email https://www.googleapis.com/auth/gmail.modify`
+  - scopes: `openid email https://www.googleapis.com/auth/gmail.modify https://www.googleapis.com/auth/drive.readonly`
   - `access_type=offline`, `prompt=consent`, `include_granted_scopes=false`
   - `login_hint=<expected email for alias>`
 - `GET /link/callback`:
@@ -131,16 +131,22 @@ Returns `[{ alias, email, status: "ok" | "needs_relink" | "not_linked", link_url
   5. Sort people's threads first and flagged ones after, newest first within each, and cap at `max_results`. The early stop counts all kept threads, so flagged threads are only ordered among the threads checked.
 - Returns `{ threads: [{ thread_id, from, subject, last_message_date, message_count, unread, likely_automated, automated_reason? }] }`, plus `partial` and `note` when a rate limit stopped it early (§9). **Metadata only, no bodies.** Claude decides which threads actually need a reply and calls `get_thread` for those.
 
-### `create_draft(account, body, reply_to_thread_id?, to?, cc?, subject?)`
+### `create_draft(account, body, reply_to_thread_id?, to?, cc?, subject?, drive_file_ids?)`
 - **Reply** (`reply_to_thread_id` set):
   - Draft in the thread's own account, with `threadId` set.
   - Set `In-Reply-To` and `References` from the last message's `Message-ID`.
   - Subject is `Re: <original>` (don't double the `Re:`).
   - `to` defaults to the last message's `Reply-To`, or else its `From`.
 - **New email** (no thread): `to` and `subject` are required, otherwise `INVALID_INPUT`. Claude must have an account the user named explicitly. Enforce this in the tool description, since the server can't know what the user said.
-- Plain-text body, RFC 2822 message, base64url encoded.
-- Returns `{ draft_id, thread_id, gmail_url }`.
+- **Attachments** (`drive_file_ids` set): fetches up to 10 Google Drive files (5 MB total) from the same account using `drive.readonly` (exporting Google Docs, Sheets, Slides, and Drawings as PDF) and builds a `multipart/mixed` RFC 2822 message. When omitted, builds a plain-text RFC 2822 message.
+- Returns `{ draft_id, thread_id, gmail_url }` (plus `attachments` metadata when Drive files were attached).
 - **Never** call `drafts.send` or `messages.send`. No code path may reach them.
+
+### `update_draft(account, draft_id, body?, to?, cc?, subject?, drive_file_ids?)`
+- Fetches the existing draft (`drafts.get` with `format=full`) and replaces it (`drafts.update`), preserving `threadId`, `In-Reply-To`, `References`, `To`, `Cc`, `Subject`, and plain-text body unless explicitly overridden.
+- Optional `drive_file_ids` attaches Google Drive files from the same account (replacing any previous attachments on the draft).
+- Returns `{ draft_id, thread_id, gmail_url }` (plus `attachments` metadata when Drive files were attached).
+- **Never** sends anything.
 
 ### `modify_labels(account, thread_id, add = [], remove = [])`
 - Label names are resolved to IDs via `labels.list` (cache this per alias for 10 minutes).
@@ -219,8 +225,8 @@ The sanitizer is a pure function with its own unit tests (§13).
 
 ## 12. Google Cloud setup
 
-1. Create a new project, then enable the **Gmail API**.
-2. OAuth consent screen: External. Add scopes `openid`, `email`, `.../auth/gmail.modify`.
+1. Create a new project, then enable the **Gmail API** and **Google Drive API**.
+2. OAuth consent screen: External. Add scopes `openid`, `email`, `.../auth/gmail.modify`, `.../auth/drive.readonly`.
 3. **Publishing status: In production** (unverified). If it stays in Testing, refresh tokens expire after 7 days. You'll click through an "unverified app" warning once per account. Check Google's current policy at setup time.
 4. OAuth client of type Web application, with authorized redirect URIs:
    - `https://mcp.example.com/callback`

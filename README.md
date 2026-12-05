@@ -29,7 +29,8 @@ Built for day-to-day personal and professional inbox triage across desktop and m
 | `search_threads` | Runs Gmail search queries and returns sanitized snippets, labels, and pagination tokens |
 | `get_thread` | Returns ordered, sanitized messages in a thread with attachment metadata (never attachment bytes) |
 | `find_awaiting_reply` | Filters recent inbox threads to real people awaiting a reply (excludes own replies, `List-Unsubscribe`, `Auto-Submitted`, and `noreply` senders; flags SES/SendGrid/Mailchimp transactional mail rather than dropping recruiters or clinics) |
-| `create_draft` | Creates a threaded reply draft or standalone draft in the selected account's Drafts folder |
+| `create_draft` | Creates a threaded reply draft or standalone draft in the selected account's Drafts folder, with optional Google Drive file attachments |
+| `update_draft` | Updates an existing draft's body, recipients, subject, or Google Drive file attachments without sending |
 | `modify_labels` | Adds or removes user labels plus `STARRED`, `UNREAD`, and `IMPORTANT` |
 
 ## Tech Stack
@@ -54,7 +55,7 @@ npm run dev          # Start local Worker on http://localhost:8788
 `wrangler.jsonc` ships with placeholder emails (`alex.personal@example.com`, `alex.work@example.com`), domain (`mcp.example.com`), and KV namespace IDs. Keep your real deployment settings in a gitignored `wrangler.local.jsonc`:
 
 1. Copy `wrangler.jsonc` to `wrangler.local.jsonc` (already in `.gitignore`) and fill in your KV namespace IDs (`OAUTH_KV`, `TOKENS_KV`), custom domain, `PUBLIC_BASE_URL`, `ALLOWED_LOGIN_EMAILS`, and `ACCOUNTS`.
-2. Provision Google OAuth credentials (`openid`, `email`, `https://www.googleapis.com/auth/gmail.modify`) and set Worker secrets:
+2. Enable the **Gmail API** and **Google Drive API** in Google Cloud, provision Google OAuth credentials (`openid`, `email`, `https://www.googleapis.com/auth/gmail.modify`, `https://www.googleapis.com/auth/drive.readonly`), and set Worker secrets:
    ```bash
    npx wrangler secret put GOOGLE_CLIENT_ID -c wrangler.local.jsonc
    npx wrangler secret put GOOGLE_CLIENT_SECRET -c wrangler.local.jsonc

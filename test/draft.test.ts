@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { buildDraft, replySubject } from "../src/draft";
+import { buildDraft, buildUpdatedDraft, replySubject } from "../src/draft";
 import { ToolError } from "../src/errors";
 import type { GmailMessage } from "../src/gmail";
 
@@ -139,5 +139,78 @@ describe("buildDraft (encoding)", () => {
 		const { headers } = parse(draft.raw);
 		expect(headers.has("bcc")).toBe(false);
 		expect(headers.get("subject")).toBe("Hi Bcc: evil@example.com");
+	});
+});
+
+describe("buildDraft (attachments)", () => {
+	it("builds a multipart/mixed message with base64 attachments", () => {
+		const pdfBytes = new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x2d, 0x31, 0x2e, 0x37]);
+		const draft = buildDraft(
+			{
+				body: "Attached is the prescription.",
+				attachments: [{ filename: "Cubby sheet prescription.pdf", mimeType: "application/pdf", bytes: pdfBytes }],
+			},
+			lastMessage(parent),
+		);
+		const raw = atob(draft.raw.replace(/-/g, "+").replace(/_/g, "/"));
+		expect(draft.threadId).toBe("thread-1");
+		const boundaryMatch = raw.match(/Content-Type: multipart\/mixed; boundary="([^"]+)"/);
+		expect(boundaryMatch).not.toBeNull();
+		const boundary = boundaryMatch![1];
+		expect(raw).toContain(`--${boundary}\r\nContent-Type: text/plain; charset="UTF-8"`);
+		expect(raw).toContain(
+			`--${boundary}\r\nContent-Type: application/pdf; name="Cubby sheet prescription.pdf"\r\nContent-Disposition: attachment; filename="Cubby sheet prescription.pdf"\r\nContent-Transfer-Encoding: base64\r\n\r\nJVBERi0xLjc=\r\n--${boundary}--`,
+		);
+	});
+
+	it("sanitizes unsafe MIME types and filenames", () => {
+		const draft = buildDraft({
+			body: "Hi",
+			to: "a@example.com",
+			subject: "Test",
+			attachments: [{ filename: 'evil"\r\nBcc: x/y.pdf', mimeType: "bad\r\nmime", bytes: new Uint8Array([1, 2, 3]) }],
+		});
+		const raw = atob(draft.raw.replace(/-/g, "+").replace(/_/g, "/"));
+		expect(raw).not.toMatch(/\r\nBcc:/i);
+		expect(raw).toContain("Content-Type: application/octet-stream;");
+	});
+});
+
+describe("buildUpdatedDraft", () => {
+	const existingDraft = lastMessage({
+		To: "front-desk@clinic.example",
+		Cc: "nurse@clinic.example",
+		Subject: "Re: Appointment on Friday",
+		"In-Reply-To": "<abc@clinic.example>",
+		References: "<abc@clinic.example>",
+	});
+
+	it("preserves existing headers, threadId, and body when only adding attachments", () => {
+		const draft = buildUpdatedDraft(
+			{ attachments: [{ filename: "rx.pdf", mimeType: "application/pdf", bytes: new Uint8Array([0x25, 0x50, 0x44, 0x46]) }] },
+			existingDraft,
+			"Original body text",
+		);
+		const raw = atob(draft.raw.replace(/-/g, "+").replace(/_/g, "/"));
+		expect(draft.threadId).toBe("thread-1");
+		expect(raw).toContain("To: front-desk@clinic.example\r\n");
+		expect(raw).toContain("Cc: nurse@clinic.example\r\n");
+		expect(raw).toContain("Subject: Re: Appointment on Friday\r\n");
+		expect(raw).toContain("In-Reply-To: <abc@clinic.example>\r\n");
+		expect(raw).toContain("References: <abc@clinic.example>\r\n");
+		expect(raw).toContain('filename="rx.pdf"');
+	});
+
+	it("allows overriding body, recipients, subject, and clearing Cc", () => {
+		const draft = buildUpdatedDraft(
+			{ body: "Updated body", to: "other@clinic.example", cc: "", subject: "Updated subject" },
+			existingDraft,
+			"Original body text",
+		);
+		const { headers, body } = parse(draft.raw);
+		expect(headers.get("to")).toBe("other@clinic.example");
+		expect(headers.has("cc")).toBe(false);
+		expect(headers.get("subject")).toBe("Updated subject");
+		expect(body).toBe("Updated body");
 	});
 });

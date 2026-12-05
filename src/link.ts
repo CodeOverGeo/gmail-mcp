@@ -10,7 +10,8 @@ import { kvKeys, saveLinkedAccount } from "./token-store";
 import { fetchUpstreamAuthToken, GOOGLE_AUTHORIZE_URL, GOOGLE_TOKEN_URL, getUpstreamAuthorizeUrl } from "./utils";
 
 export const GMAIL_MODIFY_SCOPE = "https://www.googleapis.com/auth/gmail.modify";
-const LINK_SCOPES = `openid email ${GMAIL_MODIFY_SCOPE}`;
+export const DRIVE_READONLY_SCOPE = "https://www.googleapis.com/auth/drive.readonly";
+const LINK_SCOPES = `openid email ${GMAIL_MODIFY_SCOPE} ${DRIVE_READONLY_SCOPE}`;
 const STATE_TTL_SECONDS = 600;
 
 type LinkState = { alias: string; created_at: number };

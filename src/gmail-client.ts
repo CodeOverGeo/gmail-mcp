@@ -11,6 +11,7 @@ import { kvKeys, loadLinkedAccount } from "./token-store";
 import { GOOGLE_TOKEN_URL } from "./utils";
 
 const GMAIL_BASE = "https://gmail.googleapis.com/gmail/v1/users/me/";
+const DRIVE_BASE = "https://www.googleapis.com/drive/v3/";
 const EXPIRY_MARGIN_MS = 60_000;
 const KV_MIN_TTL_SECONDS = 60;
 // Truncated exponential backoff on rate limits: about 1s, then 4s, each plus up
@@ -59,12 +60,24 @@ function assertSafePath(path: string): void {
 	}
 }
 
-async function errorReasons(response: Response): Promise<string[]> {
+function assertSafeDrivePath(path: string): void {
+	if (!/^files\/[A-Za-z0-9_-]{1,256}(\/export)?$/.test(path)) {
+		throw new Error("Invalid Google Drive API path");
+	}
+}
+
+async function errorInfo(response: Response): Promise<{ reasons: string[]; status?: string }> {
 	try {
-		const body = (await response.clone().json()) as { error?: { errors?: { reason?: string }[] } };
-		return (body.error?.errors ?? []).map((e) => e.reason ?? "");
+		const body = (await response.clone().json()) as {
+			error?: { status?: string; errors?: { reason?: string }[]; details?: { reason?: string }[] };
+		};
+		const reasons = [
+			...(body.error?.errors ?? []).map((e) => e.reason ?? ""),
+			...(body.error?.details ?? []).map((d) => d.reason ?? ""),
+		].filter(Boolean);
+		return { reasons, status: body.error?.status };
 	} catch {
-		return [];
+		return { reasons: [] };
 	}
 }
 
@@ -97,6 +110,18 @@ export class GmailClient {
 
 	post<T>(path: string, body: unknown, query?: Query): Promise<T> {
 		return this.request<T>("POST", path, query, body);
+	}
+
+	put<T>(path: string, body: unknown, query?: Query): Promise<T> {
+		return this.request<T>("PUT", path, query, body);
+	}
+
+	driveGetJson<T>(path: string, query?: Query): Promise<T> {
+		return this.driveRequest<T>(path, query, "json");
+	}
+
+	driveGetBytes(path: string, query?: Query): Promise<Uint8Array> {
+		return this.driveRequest<Uint8Array>(path, query, "bytes");
 	}
 
 	private error(code: ErrorCode, message: string): ToolError {
@@ -246,7 +271,7 @@ export class GmailClient {
 				continue;
 			}
 
-			const reasons = response.status === 403 ? await errorReasons(response) : [];
+			const { reasons } = response.status === 403 ? await errorInfo(response) : { reasons: [] };
 			const rateLimited = response.status === 429 || reasons.some((r) => RATE_LIMIT_REASONS.has(r));
 			if (rateLimited && rateLimitRetries < RATE_LIMIT_RETRIES) {
 				this.record(response.status, started, null);
@@ -267,6 +292,92 @@ export class GmailClient {
 				error = this.error("INVALID_INPUT", "Gmail rejected the request as invalid.");
 			} else {
 				error = this.error("UPSTREAM_ERROR", "The Gmail request failed.");
+			}
+			this.record(response.status, started, error.code);
+			throw error;
+		}
+	}
+
+	private async driveRequest<T>(path: string, query: Query | undefined, responseType: "json" | "bytes"): Promise<T> {
+		assertSafeDrivePath(path);
+
+		const url = new URL(path, DRIVE_BASE);
+		for (const [name, value] of Object.entries(query ?? {})) {
+			if (value === undefined) continue;
+			for (const v of Array.isArray(value) ? value : [value]) url.searchParams.append(name, String(v));
+		}
+
+		let token = await this.cachedAccessToken();
+		let fromCache = token !== null;
+		token ??= await this.refreshAccessToken();
+		let rateLimitRetries = 0;
+
+		for (;;) {
+			const started = Date.now();
+			let response: Response;
+			try {
+				response = await fetch(url, {
+					method: "GET",
+					headers: { Authorization: `Bearer ${token}` },
+				});
+			} catch {
+				this.record(null, started, "UPSTREAM_ERROR");
+				throw this.error("UPSTREAM_ERROR", "Couldn't reach Google Drive.");
+			}
+
+			if (response.ok) {
+				this.record(response.status, started, null);
+				if (responseType === "bytes") {
+					return new Uint8Array(await response.arrayBuffer()) as T;
+				}
+				const text = await response.text();
+				return (text ? JSON.parse(text) : undefined) as T;
+			}
+
+			if (response.status === 401 && fromCache) {
+				this.record(response.status, started, null);
+				await this.env.TOKENS_KV.delete(kvKeys.accessToken(this.alias));
+				token = await this.refreshAccessToken();
+				fromCache = false;
+				continue;
+			}
+
+			const { reasons } = response.status === 403 ? await errorInfo(response) : { reasons: [] };
+			const wwwAuth = response.headers.get("WWW-Authenticate") ?? "";
+			const rateLimited = response.status === 429 || reasons.some((r) => RATE_LIMIT_REASONS.has(r));
+			if (rateLimited && rateLimitRetries < RATE_LIMIT_RETRIES) {
+				this.record(response.status, started, null);
+				await this.sleep(retryDelay(response, rateLimitRetries, this.random));
+				rateLimitRetries++;
+				continue;
+			}
+
+			let error: ToolError;
+			if (rateLimited) {
+				error = this.error("GMAIL_RATE_LIMITED", "Google Drive is rate limiting this account. Try again shortly.");
+			} else if (
+				response.status === 403 &&
+				(reasons.includes("insufficientPermissions") ||
+					reasons.includes("ACCESS_TOKEN_SCOPE_INSUFFICIENT") ||
+					wwwAuth.includes("insufficient_scope"))
+			) {
+				// Do not mark the whole inbox as needs_relink: regular Gmail tools still work
+				// until the user re-links with Drive access.
+				error = this.error(
+					"ACCOUNT_NEEDS_RELINK",
+					`The ${this.alias} inbox needs to be re-linked with Google Drive access to attach Drive files. Open relink_url to fix it.`,
+				);
+			} else if (response.status === 403 && reasons.includes("accessNotConfigured")) {
+				error = this.error(
+					"UPSTREAM_ERROR",
+					"Google Drive API is not enabled for this connector's Google Cloud project.",
+				);
+			} else if (response.status === 404) {
+				error = this.error("NOT_FOUND", "Google Drive couldn't find that file, or this account doesn't have access to it.");
+			} else if (response.status === 400) {
+				error = this.error("INVALID_INPUT", "Google Drive rejected the file request as invalid.");
+			} else {
+				error = this.error("UPSTREAM_ERROR", "The Google Drive request failed.");
 			}
 			this.record(response.status, started, error.code);
 			throw error;
