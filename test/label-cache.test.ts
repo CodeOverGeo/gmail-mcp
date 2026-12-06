@@ -1,7 +1,7 @@
 import { env } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { GmailClient } from "../src/gmail-client";
-import { getLabels } from "../src/label-cache";
+import { getLabels, invalidateLabels } from "../src/label-cache";
 import { saveLinkedAccount } from "../src/token-store";
 
 const labelsResponse = {
@@ -83,5 +83,18 @@ describe("getLabels", () => {
 		});
 
 		expect(await getLabels(client(), env, "personal")).toEqual([]);
+	});
+});
+
+describe("invalidateLabels", () => {
+	it("deletes the cached label entry so the next getLabels refetches from Gmail", async () => {
+		await getLabels(client(), env, "personal");
+		expect(await env.TOKENS_KV.get("gmail-labels:personal")).not.toBeNull();
+
+		await invalidateLabels(env, "personal");
+		expect(await env.TOKENS_KV.get("gmail-labels:personal")).toBeNull();
+
+		await getLabels(client(), env, "personal");
+		expect(gmailCalls).toBe(2);
 	});
 });
