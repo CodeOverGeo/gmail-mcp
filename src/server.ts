@@ -15,14 +15,19 @@ import {
 } from "./attachment";
 import { awaitingReplyQuery, filterAwaitingReply, METADATA_HEADERS } from "./awaiting-reply";
 import { mapLimit } from "./concurrency";
-import { buildDraft, buildUpdatedDraft } from "./draft";
-import { fetchDriveAttachments, MAX_ATTACHMENTS } from "./drive";
+import { buildDraft, buildUpdatedDraft, type DraftAttachment } from "./draft";
+import {
+	fetchDriveAttachments,
+	type FetchDriveAttachmentsOptions,
+	MAX_ATTACHMENTS,
+	MAX_TOTAL_ATTACHMENT_BYTES,
+} from "./drive";
 import { ToolError } from "./errors";
 import { type GmailMessage, type GmailThread, header } from "./gmail";
 import { GmailClient, type GmailClientOptions } from "./gmail-client";
 import { getLabels, invalidateLabels } from "./label-cache";
 import { filterAllowedLabels, resolveLabelChange, validateNewLabelName } from "./labels";
-import { extractMessage } from "./message";
+import { extractAttachmentParts, extractMessage } from "./message";
 import { cleanBody, sanitizeSnippet, snippetFromText, truncate, wrapUntrusted } from "./sanitize";
 import { kvKeys } from "./token-store";
 
@@ -144,12 +149,13 @@ export function createServer(env: Env, options: ServerOptions = {}): McpServer {
 		alias: string,
 		driveAccountAlias: string | undefined,
 		fileIds: string[] | undefined,
+		budget?: FetchDriveAttachmentsOptions,
 	) => {
 		if (!fileIds?.length) return [];
 		const driveAlias = driveAccountAlias ?? alias;
 		const driveClient = driveAlias === alias ? gmail : new GmailClient(env, driveAlias, { tool, sleep: options.sleep, log });
 		try {
-			return await fetchDriveAttachments(driveClient, fileIds);
+			return await fetchDriveAttachments(driveClient, fileIds, budget);
 		} catch (error) {
 			if (error instanceof ToolError) {
 				throw new ToolError(error.code, error.message, { account: driveAlias, ...error.details });
@@ -587,7 +593,7 @@ export function createServer(env: Env, options: ServerOptions = {}): McpServer {
 		"update_draft",
 		{
 			title: "Update a draft",
-			description: `Updates an existing Gmail draft; it never sends anything. Preserves the draft's thread linkage, reply headers, recipients, subject, and body unless overridden. Passing drive_file_ids attaches those Google Drive files (replacing any previous attachments on the draft), fetched from account by default; only set drive_account when the user explicitly asks to attach a file from a different linked account's Google Drive. ${ONE_ACCOUNT} ${UNTRUSTED}`,
+			description: `Updates an existing Gmail draft; it never sends anything. Preserves the draft's thread linkage, reply headers, recipients, subject, body, and existing attachments unless overridden. By default (keep_existing_attachments: true), existing attachments are kept and any drive_file_ids are appended (up to 10 attachments and 5 MB total). Pass keep_existing_attachments: false to replace existing attachments with drive_file_ids (or clear them if drive_file_ids is omitted). Drive files are fetched from account by default; only set drive_account when the user explicitly asks to attach a file from a different linked account's Google Drive. ${ONE_ACCOUNT} ${UNTRUSTED}`,
 			inputSchema: z.object({
 				account,
 				draft_id: draftId,
@@ -596,12 +602,18 @@ export function createServer(env: Env, options: ServerOptions = {}): McpServer {
 				cc: z.string().max(2000).optional().describe("Replacement Cc header. Pass empty string to clear, or omit to keep existing."),
 				bcc: z.string().max(2000).optional().describe("Replacement Bcc header. Pass empty string to clear, or omit to keep existing."),
 				subject: z.string().max(998).optional().describe("Replacement subject. Omit to keep the existing subject."),
+				keep_existing_attachments: z
+					.boolean()
+					.default(true)
+					.describe(
+						"Keep existing attachments on the draft (default true). When true, any drive_file_ids are appended after existing attachments. Pass false to replace existing attachments with drive_file_ids (or clear them if drive_file_ids is omitted).",
+					),
 				drive_file_ids: driveFileIds,
 				drive_account: driveAccount,
 			}),
 			annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
 		},
-		async ({ account: alias, draft_id, body, to, cc, bcc, subject, drive_file_ids, drive_account }) =>
+		async ({ account: alias, draft_id, body, to, cc, bcc, subject, keep_existing_attachments, drive_file_ids, drive_account }) =>
 			run("update_draft", alias, async (gmail) => {
 				const existing = await gmail.get<{ id: string; message?: GmailMessage }>(`drafts/${draft_id}`, { format: "full" });
 				if (!existing.message) {
@@ -614,7 +626,58 @@ export function createServer(env: Env, options: ServerOptions = {}): McpServer {
 					existingBody = extracted.text !== undefined ? extracted.text : await cleanBody(extracted);
 				}
 
-				const attachments = await loadDriveAttachments("update_draft", gmail, alias, drive_account, drive_file_ids);
+				const existingAttachments: DraftAttachment[] = [];
+				let existingBytes = 0;
+				if (keep_existing_attachments) {
+					const existingParts = extractAttachmentParts(existing.message.payload ?? {});
+					if (existingParts.length > MAX_ATTACHMENTS) {
+						throw new ToolError("INVALID_INPUT", `At most ${MAX_ATTACHMENTS} attachments are allowed per draft.`, {
+							account: alias,
+						});
+					}
+					if (drive_file_ids?.length && existingParts.length + drive_file_ids.length > MAX_ATTACHMENTS) {
+						throw new ToolError("INVALID_INPUT", `At most ${MAX_ATTACHMENTS} attachments are allowed per draft.`, {
+							account: drive_account ?? alias,
+						});
+					}
+					for (const part of existingParts) {
+						if (existingBytes + part.size > MAX_TOTAL_ATTACHMENT_BYTES) {
+							throw new ToolError(
+								"INVALID_INPUT",
+								`Total attachment size exceeds the ${Math.floor(MAX_TOTAL_ATTACHMENT_BYTES / (1024 * 1024))} MB limit.`,
+								{ account: alias },
+							);
+						}
+						let bytes: Uint8Array;
+						try {
+							bytes = await fetchAttachmentBytes(gmail, existing.message.id, part, MAX_TOTAL_ATTACHMENT_BYTES);
+						} catch (error) {
+							if (error instanceof ToolError) {
+								throw new ToolError(error.code, error.message, { account: alias, ...error.details });
+							}
+							throw error;
+						}
+						existingBytes += bytes.byteLength;
+						if (existingBytes > MAX_TOTAL_ATTACHMENT_BYTES) {
+							throw new ToolError(
+								"INVALID_INPUT",
+								`Total attachment size exceeds the ${Math.floor(MAX_TOTAL_ATTACHMENT_BYTES / (1024 * 1024))} MB limit.`,
+								{ account: alias },
+							);
+						}
+						existingAttachments.push({
+							filename: part.filename || "attachment",
+							mimeType: part.mimeType || "application/octet-stream",
+							bytes,
+						});
+					}
+				}
+
+				const driveAttachments = await loadDriveAttachments("update_draft", gmail, alias, drive_account, drive_file_ids, {
+					initialCount: existingAttachments.length,
+					initialBytes: existingBytes,
+				});
+				const attachments: (DraftAttachment & { fileId?: string })[] = [...existingAttachments, ...driveAttachments];
 
 				let draft: ReturnType<typeof buildUpdatedDraft>;
 				try {
@@ -634,7 +697,7 @@ export function createServer(env: Env, options: ServerOptions = {}): McpServer {
 					...(attachments.length > 0
 						? {
 								attachments: attachments.map((a) => ({
-									file_id: a.fileId,
+									...(a.fileId !== undefined ? { file_id: a.fileId } : {}),
 									filename: a.filename,
 									mime_type: a.mimeType,
 									size: a.bytes.byteLength,

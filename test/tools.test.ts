@@ -2,6 +2,7 @@ import { env } from "cloudflare:test";
 import { Client } from "@modelcontextprotocol/client";
 import { InMemoryTransport } from "@modelcontextprotocol/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { MAX_TOTAL_ATTACHMENT_BYTES } from "../src/drive";
 import { createServer } from "../src/server";
 import { saveLinkedAccount } from "../src/token-store";
 import { b64url, b64urlBytes, type FakeGmail, fromB64url, installFakeGmail, message } from "./fake-gmail";
@@ -1322,6 +1323,302 @@ describe("update_draft", () => {
 		expect(result.isError).toBe(true);
 		expect(gmail.requests).toHaveLength(0);
 		expect(gmail.driveRequests).toHaveLength(0);
+	});
+
+	it("exposes keep_existing_attachments defaulting to true in schema and description", async () => {
+		const { tools } = await client.listTools();
+		const tool = tools.find((t) => t.name === "update_draft")!;
+		const schema = tool.inputSchema as {
+			properties: Record<string, { type?: string; default?: unknown; description?: string }>;
+			required: string[];
+		};
+		expect(schema.required).not.toContain("keep_existing_attachments");
+		expect(schema.properties.keep_existing_attachments.type).toBe("boolean");
+		expect(schema.properties.keep_existing_attachments.default).toBe(true);
+		expect(tool.description).toMatch(/keep_existing_attachments/);
+	});
+
+	it("preserves existing attachmentId and inline attachments by default when editing body, subject, and recipients", async () => {
+		const pdfBytes = new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x2d, 0x31, 0x2e, 0x37]);
+		const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+		gmail.attachments.set("m-draft-att/att-pdf", { data: b64urlBytes(pdfBytes), size: pdfBytes.byteLength });
+		gmail.drafts.set(
+			"r-with-att",
+			message("t1", {
+				id: "m-draft-att",
+				headers: {
+					To: "front@clinic.example",
+					Subject: "Re: Appointment",
+				},
+				text: "Original body.",
+				attachments: [
+					{ filename: "report.pdf", mimeType: "application/pdf", size: pdfBytes.byteLength, attachmentId: "att-pdf" },
+					{ filename: "diagram.png", mimeType: "image/png", size: pngBytes.byteLength, data: b64urlBytes(pngBytes) },
+				],
+			}),
+		);
+
+		const result = await call("update_draft", {
+			account: "personal",
+			draft_id: "r-with-att",
+			body: "Updated body.",
+			subject: "Re: Updated Appointment",
+			to: "intake@clinic.example",
+		});
+
+		expect(result.isError).toBe(false);
+		expect(result.data).toEqual({
+			draft_id: "r-with-att",
+			thread_id: "t1",
+			gmail_url: "https://mail.google.com/mail/u/alex.personal@example.com/#drafts?compose=m-draft-updated",
+			attachments: [
+				{ filename: "report.pdf", mime_type: "application/pdf", size: pdfBytes.byteLength },
+				{ filename: "diagram.png", mime_type: "image/png", size: pngBytes.byteLength },
+			],
+		});
+
+		expect(gmail.requests.some((r) => r.method === "GET" && r.path === "messages/m-draft-att/attachments/att-pdf")).toBe(true);
+		const put = gmail.requests.find((r) => r.method === "PUT" && r.path === "drafts/r-with-att")!;
+		const raw = fromB64url((put.body as { message: { raw: string } }).message.raw);
+		expect(raw).toContain("To: intake@clinic.example\r\n");
+		expect(raw).toContain("Subject: Re: Updated Appointment\r\n");
+		expect(raw).toContain(btoa("Updated body."));
+		expect(raw).toContain('Content-Type: application/pdf; name="report.pdf"');
+		expect(raw).toContain(btoa(String.fromCharCode(...pdfBytes)));
+		expect(raw).toContain('Content-Type: image/png; name="diagram.png"');
+		expect(raw).toContain(btoa(String.fromCharCode(...pngBytes)));
+	});
+
+	it("appends drive_file_ids after preserved existing attachments, including cross-account drive_account", async () => {
+		await link("professional", "alex.work@example.com");
+		const existingBytes = new Uint8Array([0x25, 0x50, 0x44, 0x46]);
+		const driveBytes = new TextEncoder().encode("new-work-file");
+		gmail.attachments.set("m-draft-att/att-existing", { data: b64urlBytes(existingBytes), size: existingBytes.byteLength });
+		gmail.drafts.set(
+			"r-with-att",
+			message("t1", {
+				id: "m-draft-att",
+				headers: { To: "front@clinic.example", Subject: "Re: Appointment" },
+				text: "Existing body.",
+				attachments: [
+					{ filename: "existing.pdf", mimeType: "application/pdf", size: existingBytes.byteLength, attachmentId: "att-existing" },
+				],
+			}),
+		);
+		gmail.driveFiles.set("work-doc", { name: "Notes", mimeType: "text/plain", bytes: driveBytes });
+
+		const result = await call("update_draft", {
+			account: "personal",
+			drive_account: "professional",
+			draft_id: "r-with-att",
+			keep_existing_attachments: true,
+			drive_file_ids: ["work-doc"],
+		});
+
+		expect(result.isError).toBe(false);
+		expect(result.data.attachments).toEqual([
+			{ filename: "existing.pdf", mime_type: "application/pdf", size: existingBytes.byteLength },
+			{ file_id: "work-doc", filename: "Notes.txt", mime_type: "text/plain", size: driveBytes.byteLength },
+		]);
+
+		const attReq = gmail.requests.find((r) => r.path === "messages/m-draft-att/attachments/att-existing")!;
+		expect(attReq.authorization).toBe("Bearer ya29.refresh-personal");
+		for (const req of gmail.driveRequests) {
+			expect(req.authorization).toBe("Bearer ya29.refresh-professional");
+		}
+		const put = gmail.requests.find((r) => r.method === "PUT" && r.path === "drafts/r-with-att")!;
+		expect(put.authorization).toBe("Bearer ya29.refresh-personal");
+		const raw = fromB64url((put.body as { message: { raw: string } }).message.raw);
+		expect(raw.indexOf('filename="existing.pdf"')).toBeGreaterThan(-1);
+		expect(raw.indexOf('filename="Notes.txt"')).toBeGreaterThan(raw.indexOf('filename="existing.pdf"'));
+	});
+
+	it("drops existing attachments when keep_existing_attachments is false without drive_file_ids", async () => {
+		const existingBytes = new Uint8Array([0x25, 0x50, 0x44, 0x46]);
+		gmail.attachments.set("m-draft-att/att-existing", { data: b64urlBytes(existingBytes), size: existingBytes.byteLength });
+		gmail.drafts.set(
+			"r-with-att",
+			message("t1", {
+				id: "m-draft-att",
+				headers: { To: "front@clinic.example", Subject: "Re: Appointment" },
+				text: "Existing body.",
+				attachments: [
+					{ filename: "existing.pdf", mimeType: "application/pdf", size: existingBytes.byteLength, attachmentId: "att-existing" },
+				],
+			}),
+		);
+
+		const result = await call("update_draft", {
+			account: "personal",
+			draft_id: "r-with-att",
+			keep_existing_attachments: false,
+		});
+
+		expect(result.isError).toBe(false);
+		expect(result.data.attachments).toBeUndefined();
+		expect(gmail.requests.some((r) => r.path.includes("/attachments/"))).toBe(false);
+		const put = gmail.requests.find((r) => r.method === "PUT" && r.path === "drafts/r-with-att")!;
+		const raw = fromB64url((put.body as { message: { raw: string } }).message.raw);
+		expect(raw).not.toContain("Content-Disposition: attachment");
+		expect(raw).not.toContain("existing.pdf");
+	});
+
+	it("replaces existing attachments with drive_file_ids when keep_existing_attachments is false", async () => {
+		const existingBytes = new Uint8Array([0x25, 0x50, 0x44, 0x46]);
+		const newBytes = new TextEncoder().encode("replacement");
+		gmail.attachments.set("m-draft-att/att-existing", { data: b64urlBytes(existingBytes), size: existingBytes.byteLength });
+		gmail.drafts.set(
+			"r-with-att",
+			message("t1", {
+				id: "m-draft-att",
+				headers: { To: "front@clinic.example", Subject: "Re: Appointment" },
+				text: "Existing body.",
+				attachments: [
+					{ filename: "existing.pdf", mimeType: "application/pdf", size: existingBytes.byteLength, attachmentId: "att-existing" },
+				],
+			}),
+		);
+		gmail.driveFiles.set("new-1", { name: "Replacement.txt", mimeType: "text/plain", bytes: newBytes });
+
+		const result = await call("update_draft", {
+			account: "personal",
+			draft_id: "r-with-att",
+			keep_existing_attachments: false,
+			drive_file_ids: ["new-1"],
+		});
+
+		expect(result.isError).toBe(false);
+		expect(result.data.attachments).toEqual([
+			{ file_id: "new-1", filename: "Replacement.txt", mime_type: "text/plain", size: newBytes.byteLength },
+		]);
+		expect(gmail.requests.some((r) => r.path.includes("/attachments/"))).toBe(false);
+		const put = gmail.requests.find((r) => r.method === "PUT" && r.path === "drafts/r-with-att")!;
+		const raw = fromB64url((put.body as { message: { raw: string } }).message.raw);
+		expect(raw).not.toContain("existing.pdf");
+		expect(raw).toContain('filename="Replacement.txt"');
+	});
+
+	it("rejects combined existing + Drive attachment count over 10 with INVALID_INPUT and proper account attribution", async () => {
+		await link("professional", "alex.work@example.com");
+		const existingAttachments = Array.from({ length: 7 }, (_, i) => ({
+			filename: `file-${i}.txt`,
+			mimeType: "text/plain",
+			size: 4,
+			data: b64url("data"),
+		}));
+		gmail.drafts.set(
+			"r-many",
+			message("t1", {
+				id: "m-draft-many",
+				headers: { To: "front@clinic.example", Subject: "Many" },
+				text: "Body",
+				attachments: existingAttachments,
+			}),
+		);
+
+		const result = await call("update_draft", {
+			account: "personal",
+			drive_account: "professional",
+			draft_id: "r-many",
+			drive_file_ids: ["d1", "d2", "d3", "d4"],
+		});
+
+		expect(result.isError).toBe(true);
+		expect(result.data).toMatchObject({ code: "INVALID_INPUT", account: "professional" });
+		expect(gmail.driveRequests).toHaveLength(0);
+		expect(gmail.requests.filter((r) => r.method === "PUT")).toHaveLength(0);
+	});
+
+	it("rejects existing draft attachments alone exceeding 10 with INVALID_INPUT attributed to account", async () => {
+		const existingAttachments = Array.from({ length: 11 }, (_, i) => ({
+			filename: `file-${i}.txt`,
+			mimeType: "text/plain",
+			size: 4,
+			attachmentId: `att-${i}`,
+		}));
+		gmail.drafts.set(
+			"r-too-many",
+			message("t1", {
+				id: "m-draft-too-many",
+				headers: { To: "front@clinic.example", Subject: "Too many" },
+				text: "Body",
+				attachments: existingAttachments,
+			}),
+		);
+
+		const result = await call("update_draft", {
+			account: "personal",
+			draft_id: "r-too-many",
+			body: "Updated.",
+		});
+
+		expect(result.isError).toBe(true);
+		expect(result.data).toMatchObject({ code: "INVALID_INPUT", account: "personal" });
+		expect(gmail.requests.some((r) => r.path.includes("/attachments/"))).toBe(false);
+		expect(gmail.requests.filter((r) => r.method === "PUT")).toHaveLength(0);
+	});
+
+	it("rejects combined existing + Drive attachment size over MAX_TOTAL_ATTACHMENT_BYTES with INVALID_INPUT", async () => {
+		await link("professional", "alex.work@example.com");
+		const existingSize = Math.floor(MAX_TOTAL_ATTACHMENT_BYTES / 2) + 100;
+		const existingBytes = new Uint8Array(existingSize).fill(65);
+		gmail.attachments.set("m-draft-big/att-big", { data: b64urlBytes(existingBytes), size: existingSize });
+		gmail.drafts.set(
+			"r-big",
+			message("t1", {
+				id: "m-draft-big",
+				headers: { To: "front@clinic.example", Subject: "Big" },
+				text: "Body",
+				attachments: [
+					{ filename: "half1.bin", mimeType: "application/octet-stream", size: existingSize, attachmentId: "att-big" },
+				],
+			}),
+		);
+		gmail.driveFiles.set("half2", {
+			name: "half2.bin",
+			mimeType: "application/octet-stream",
+			bytes: new Uint8Array(10),
+			size: String(existingSize),
+		});
+
+		const result = await call("update_draft", {
+			account: "personal",
+			drive_account: "professional",
+			draft_id: "r-big",
+			drive_file_ids: ["half2"],
+		});
+
+		expect(result.isError).toBe(true);
+		expect(result.data).toMatchObject({ code: "INVALID_INPUT", account: "professional" });
+		expect(gmail.requests.filter((r) => r.method === "PUT")).toHaveLength(0);
+	});
+
+	it("rejects existing draft attachments whose combined size exceeds MAX_TOTAL_ATTACHMENT_BYTES with account attribution", async () => {
+		const halfOver = Math.floor(MAX_TOTAL_ATTACHMENT_BYTES / 2) + 100;
+		gmail.drafts.set(
+			"r-existing-big",
+			message("t1", {
+				id: "m-draft-existing-big",
+				headers: { To: "front@clinic.example", Subject: "Big" },
+				text: "Body",
+				attachments: [
+					{ filename: "a.bin", mimeType: "application/octet-stream", size: halfOver, attachmentId: "att-a" },
+					{ filename: "b.bin", mimeType: "application/octet-stream", size: halfOver, attachmentId: "att-b" },
+				],
+			}),
+		);
+		gmail.attachments.set("m-draft-existing-big/att-a", { data: b64urlBytes(new Uint8Array(halfOver).fill(65)), size: halfOver });
+
+		const result = await call("update_draft", {
+			account: "personal",
+			draft_id: "r-existing-big",
+			body: "Updated.",
+		});
+
+		expect(result.isError).toBe(true);
+		expect(result.data).toMatchObject({ code: "INVALID_INPUT", account: "personal" });
+		expect(gmail.requests.some((r) => r.path.endsWith("/att-b"))).toBe(false);
+		expect(gmail.requests.filter((r) => r.method === "PUT")).toHaveLength(0);
 	});
 });
 
