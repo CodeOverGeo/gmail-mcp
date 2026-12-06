@@ -29,6 +29,8 @@ Built for day-to-day personal and professional inbox triage across desktop and m
 | `search_threads` | Runs Gmail search queries and returns sanitized snippets, labels, and pagination tokens |
 | `get_thread` | Returns ordered, sanitized messages in a thread with attachment metadata (never attachment bytes) |
 | `find_awaiting_reply` | Filters recent inbox threads to real people awaiting a reply (excludes own replies, `List-Unsubscribe`, `Auto-Submitted`, and `noreply` senders; flags SES/SendGrid/Mailchimp transactional mail rather than dropping recruiters or clinics) |
+| `list_drafts` | Lists drafts in one inbox with recipients, subject, date, sanitized snippets, and pagination tokens |
+| `get_draft` | Returns a single draft with headers, attachment metadata (never attachment bytes), `gmail_url`, and sanitized body wrapped in `<untrusted_email>` tags |
 | `create_draft` | Creates a threaded reply draft or standalone draft in the selected account's Drafts folder, with optional Google Drive file attachments |
 | `update_draft` | Updates an existing draft's body, recipients, subject, or Google Drive file attachments without sending |
 | `list_labels` | Lists user labels plus allowed system labels (`STARRED`, `UNREAD`, `IMPORTANT`) for one inbox |

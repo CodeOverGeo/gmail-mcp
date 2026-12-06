@@ -64,7 +64,7 @@ export function installFakeGmail() {
 	const state = {
 		labels: [] as GmailLabel[],
 		threads: new Map<string, GmailMessage[]>(),
-		drafts: new Map<string, GmailMessage>(),
+		drafts: new Map<string, GmailMessage | null>(),
 		driveFiles: new Map<string, FakeDriveFile>(),
 		driveError: null as { status: number; body: unknown; headers?: Record<string, string> } | null,
 		/** Results for threads.list, keyed by the exact `q`. */
@@ -76,6 +76,8 @@ export function installFakeGmail() {
 		threadGetDelayMs: 0,
 		/** Thread IDs whose threads.get answers 429, as Gmail does when the per-user quota runs out. */
 		rateLimitedThreads: new Set<string>(),
+		/** Draft IDs whose drafts.get answers 429, as Gmail does when the per-user quota runs out. */
+		rateLimitedDrafts: new Set<string>(),
 	};
 
 	const json = (body: unknown, status = 200) => Response.json(body, { status });
@@ -176,6 +178,22 @@ export function installFakeGmail() {
 			return state.threads.has(modify[1]) ? json({ id: modify[1] }) : notFound();
 		}
 
+		if (request.method === "GET" && path === "drafts") {
+			const all = [...state.drafts.entries()].map(([id, msg]) => ({
+				id,
+				...(msg ? { message: { id: msg.id, threadId: msg.threadId } } : {}),
+			}));
+			const maxResults = Number(url.searchParams.get("maxResults") ?? "100");
+			const offset = Number(url.searchParams.get("pageToken") ?? "0");
+			const slice = all.slice(offset, offset + maxResults);
+			const nextOffset = offset + slice.length;
+			return json({
+				drafts: slice,
+				...(nextOffset < all.length ? { nextPageToken: String(nextOffset) } : {}),
+				resultSizeEstimate: all.length,
+			});
+		}
+
 		if (request.method === "POST" && path === "drafts") {
 			const draft = body as { message: { threadId?: string } };
 			return json({ id: "r-draft-1", message: { id: "m-draft-1", threadId: draft.message.threadId ?? "t-new" } });
@@ -183,8 +201,12 @@ export function installFakeGmail() {
 
 		const draftGet = /^drafts\/([^/]+)$/.exec(path);
 		if (request.method === "GET" && draftGet) {
+			if (state.rateLimitedDrafts.has(draftGet[1])) {
+				return json({ error: { code: 429, message: "Quota exceeded", errors: [{ reason: "rateLimitExceeded" }] } }, 429);
+			}
+			if (!state.drafts.has(draftGet[1])) return notFound();
 			const existing = state.drafts.get(draftGet[1]);
-			return existing ? json({ id: draftGet[1], message: existing }) : notFound();
+			return existing ? json({ id: draftGet[1], message: existing }) : json({ id: draftGet[1] });
 		}
 		if (request.method === "PUT" && draftGet) {
 			if (!state.drafts.has(draftGet[1])) return notFound();
