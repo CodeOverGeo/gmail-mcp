@@ -1,5 +1,5 @@
 /**
- * The MCP server and its six tools (SPEC §7). Every tool acts on exactly one
+ * The MCP server and its tools (SPEC §7). Every tool acts on exactly one
  * account; failures come back as structured error results (SPEC §9).
  */
 import { McpServer } from "@modelcontextprotocol/server";
@@ -38,7 +38,7 @@ const threadId = z
 const draftId = z
 	.string()
 	.regex(/^[A-Za-z0-9_-]{1,128}$/, "Not a Gmail draft ID")
-	.describe("Gmail draft ID, as returned by create_draft.");
+	.describe("Gmail draft ID, as returned by create_draft or list_drafts.");
 const driveFileId = z
 	.string()
 	.regex(/^[A-Za-z0-9_-]{1,256}$/, "Not a Google Drive file ID")
@@ -305,6 +305,106 @@ export function createServer(env: Env, options: ServerOptions = {}): McpServer {
 							note: "Gmail's rate limit for this inbox was reached before every recent thread was checked, so this list may be incomplete. Try again in a minute.",
 						}
 					: { threads };
+			}),
+	);
+
+	server.registerTool(
+		"list_drafts",
+		{
+			title: "List drafts",
+			description: `Lists drafts in one inbox with recipients, subject, date, and a short snippet of the draft's visible text. Use get_draft to read a draft in full, or update_draft to edit it. ${ONE_ACCOUNT} ${UNTRUSTED}`,
+			inputSchema: z.object({
+				account,
+				max_results: z.number().int().min(1).max(50).default(10),
+				page_token: z.string().max(512).optional().describe("next_page_token from a previous call."),
+			}),
+			annotations: { readOnlyHint: true },
+		},
+		async ({ account: alias, max_results, page_token }) =>
+			run("list_drafts", alias, async (gmail) => {
+				const list = await gmail.get<{ drafts?: { id: string }[]; nextPageToken?: string }>("drafts", {
+					maxResults: max_results,
+					pageToken: page_token,
+				});
+				const found = list.drafts ?? [];
+				if (found.length === 0) return { drafts: [], next_page_token: list.nextPageToken ?? null };
+
+				const fetched = await fetchUntilRateLimited(found, async (d) => {
+					const draft = await gmail.get<{ id: string; message?: GmailMessage }>(`drafts/${d.id}`, { format: "full" });
+					// Gmail's own snippet is built from raw text, hidden elements included (SPEC §10),
+					// so the snippet comes from the sanitized draft body instead.
+					const msg = draft.message;
+					const snippet = msg ? snippetFromText(await cleanBody(extractMessage(msg.payload ?? {}))) : "";
+					return { draft, snippet };
+				});
+				if (fetched.rateLimit && fetched.results.length === 0) throw fetched.rateLimit;
+
+				return {
+					drafts: fetched.results.map(({ draft, snippet }) => {
+						const msg = draft.message;
+						return {
+							draft_id: draft.id,
+							message_id: msg?.id ?? null,
+							thread_id: msg?.threadId ?? null,
+							to: sanitizeSnippet((msg && header(msg, "To")) ?? ""),
+							cc: sanitizeSnippet((msg && header(msg, "Cc")) ?? ""),
+							subject: sanitizeSnippet((msg && header(msg, "Subject")) ?? ""),
+							date: msg?.internalDate
+								? new Date(Number(msg.internalDate)).toISOString()
+								: (msg && sanitizeSnippet(header(msg, "Date") ?? "")) || null,
+							snippet,
+						};
+					}),
+					next_page_token: list.nextPageToken ?? null,
+					...(fetched.rateLimit
+						? {
+								partial: true,
+								note: `Gmail's rate limit for this inbox was reached, so ${fetched.skipped} of ${found.length} results were skipped. Try again in a minute for the rest.`,
+							}
+						: {}),
+				};
+			}),
+	);
+
+	server.registerTool(
+		"get_draft",
+		{
+			title: "Read a draft",
+			description: `Returns a single Gmail draft with headers, attachment metadata (never contents), gmail_url, and a cleaned plain-text body wrapped in <untrusted_email> tags. ${ONE_ACCOUNT} ${UNTRUSTED}`,
+			inputSchema: z.object({
+				account,
+				draft_id: draftId,
+				max_chars: z.number().int().min(100).max(THREAD_RESPONSE_CAP).default(THREAD_RESPONSE_CAP),
+			}),
+			annotations: { readOnlyHint: true },
+		},
+		async ({ account: alias, draft_id, max_chars }) =>
+			run("get_draft", alias, async (gmail) => {
+				const draft = await gmail.get<{ id: string; message?: GmailMessage }>(`drafts/${draft_id}`, { format: "full" });
+				if (!draft.message) {
+					throw new ToolError("NOT_FOUND", "That draft has no message content.", { account: alias });
+				}
+
+				const msg = draft.message;
+				const extracted = extractMessage(msg.payload ?? {});
+				const cleaned = truncate(await cleanBody(extracted), max_chars);
+				const field = (name: string) => sanitizeSnippet(header(msg, name) ?? "");
+				const bcc = field("Bcc");
+				const dateHeader = field("Date");
+
+				return {
+					draft_id: draft.id,
+					message_id: msg.id,
+					thread_id: msg.threadId ?? null,
+					to: field("To"),
+					cc: field("Cc"),
+					...(bcc ? { bcc } : {}),
+					subject: field("Subject"),
+					date: dateHeader || (msg.internalDate ? new Date(Number(msg.internalDate)).toISOString() : ""),
+					body: wrapUntrusted(cleaned, { account: alias, messageId: msg.id }),
+					attachments: extracted.attachments,
+					gmail_url: `https://mail.google.com/mail/u/${accounts[alias]}/#drafts?compose=${msg.id}`,
+				};
 			}),
 	);
 
