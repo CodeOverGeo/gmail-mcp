@@ -32,8 +32,8 @@ Built for day-to-day personal and professional inbox triage across desktop and m
 | `find_awaiting_reply` | Filters recent inbox threads to real people awaiting a reply (excludes own replies, `List-Unsubscribe`, `Auto-Submitted`, and `noreply` senders; flags SES/SendGrid/Mailchimp transactional mail rather than dropping recruiters or clinics) |
 | `list_drafts` | Lists drafts in one inbox with recipients, subject, date, sanitized snippets, and pagination tokens |
 | `get_draft` | Returns a single draft with headers, attachment metadata (never attachment bytes), `gmail_url`, and sanitized body wrapped in `<untrusted_email>` tags |
-| `create_draft` | Creates a threaded reply draft (including reply-all) or standalone draft in the selected account's Drafts folder, with optional Cc, Bcc, and Google Drive file attachments |
-| `update_draft` | Updates an existing draft's body, recipients (`to`, `cc`, `bcc`), subject, or Google Drive file attachments without sending |
+| `create_draft` | Creates a threaded reply draft (including reply-all) or standalone draft in the selected account's Drafts folder, with optional Cc, Bcc, and Google Drive file attachments (optionally from another linked account via `drive_account`) |
+| `update_draft` | Updates an existing draft's body, recipients (`to`, `cc`, `bcc`), subject, or Google Drive file attachments (optionally from another linked account via `drive_account`) without sending |
 | `list_labels` | Lists user labels plus allowed system labels (`STARRED`, `UNREAD`, `IMPORTANT`) for one inbox |
 | `create_label` | Creates a new user label in one inbox (refuses reserved system names; label deletion is not supported) |
 | `modify_labels` | Adds or removes user labels plus `STARRED`, `UNREAD`, and `IMPORTANT` |

@@ -91,8 +91,8 @@ export function installFakeGmail() {
 		driveError: null as { status: number; body: unknown; headers?: Record<string, string> } | null,
 		/** Results for threads.list, keyed by the exact `q`. */
 		listResults: new Map<string, { threads: { id: string; snippet: string }[]; nextPageToken?: string }>(),
-		requests: [] as { method: string; path: string; params: URLSearchParams; body?: unknown }[],
-		driveRequests: [] as { method: string; path: string; params: URLSearchParams }[],
+		requests: [] as { method: string; path: string; params: URLSearchParams; body?: unknown; authorization: string | null }[],
+		driveRequests: [] as { method: string; path: string; params: URLSearchParams; authorization: string | null }[],
 		inFlight: 0,
 		peakInFlight: 0,
 		threadGetDelayMs: 0,
@@ -110,12 +110,19 @@ export function installFakeGmail() {
 		const url = new URL(request.url);
 
 		if (request.url === "https://oauth2.googleapis.com/token") {
-			return json({ access_token: "ya29.test", expires_in: 3599 });
+			const form = await request.formData();
+			const refresh = String(form.get("refresh_token") ?? "test");
+			return json({ access_token: `ya29.${refresh}`, expires_in: 3599 });
 		}
 
 		if (request.url.startsWith(DRIVE)) {
 			const path = url.pathname.slice("/drive/v3/".length);
-			state.driveRequests.push({ method: request.method, path, params: url.searchParams });
+			state.driveRequests.push({
+				method: request.method,
+				path,
+				params: url.searchParams,
+				authorization: request.headers.get("Authorization"),
+			});
 			if (state.driveError) {
 				return new Response(JSON.stringify(state.driveError.body), {
 					status: state.driveError.status,
@@ -148,7 +155,13 @@ export function installFakeGmail() {
 
 		const path = url.pathname.slice("/gmail/v1/users/me/".length);
 		const body = request.method === "POST" || request.method === "PUT" ? await request.json() : undefined;
-		state.requests.push({ method: request.method, path, params: url.searchParams, body });
+		state.requests.push({
+			method: request.method,
+			path,
+			params: url.searchParams,
+			body,
+			authorization: request.headers.get("Authorization"),
+		});
 
 		if (request.method === "GET" && path === "labels") return json({ labels: state.labels });
 
