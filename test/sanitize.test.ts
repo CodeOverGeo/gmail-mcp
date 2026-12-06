@@ -62,6 +62,26 @@ describe("htmlToText", () => {
 	it("treats source whitespace as insignificant", async () => {
 		expect(cleanText(await htmlToText(`<p>Hello\n\n   world</p>`))).toBe("Hello world");
 	});
+
+	it("deduplicates mailto: links when the link text matches the address", async () => {
+		const html = `<p>Email <a href="mailto:alex@example.com">alex@example.com</a> or <a href="mailto:support@example.com">support</a>.</p>`;
+		expect(cleanText(await htmlToText(html))).toBe(
+			"Email alex@example.com or support (mailto:support@example.com).",
+		);
+	});
+
+	it("omits #fragment link targets", async () => {
+		expect(cleanText(await htmlToText(`<p><a href="#top">Back to top</a></p>`))).toBe("Back to top");
+	});
+
+	it("separates adjacent table cells with a space", async () => {
+		const html = `<table><tr><th>Name</th><th>Amount</th></tr><tr><td>Alice</td><td>$10</td></tr></table>`;
+		expect(cleanText(await htmlToText(html))).toBe("Name Amount\nAlice $10");
+	});
+
+	it("strips the private-use sentinel character from input HTML", async () => {
+		expect(cleanText(await htmlToText(`<p>Hello\uE000world</p>`))).toBe("Helloworld");
+	});
 });
 
 describe("cleanText", () => {

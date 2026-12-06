@@ -188,6 +188,32 @@ describe("access tokens", () => {
 		expect(await env.TOKENS_KV.get("gmail-status:personal")).toBeNull();
 	});
 
+	it("reports network errors during refreshAccessToken as UPSTREAM_ERROR", async () => {
+		await link();
+		mockGoogle({
+			token: () => {
+				throw new TypeError("network down");
+			},
+			gmail: okGmail,
+		});
+
+		const err = await errorOf(client().get("labels"));
+
+		expect(err.code).toBe("UPSTREAM_ERROR");
+		expect(logs).toHaveLength(1);
+		expect(logs[0]).toMatchObject({ status: null, error_code: "UPSTREAM_ERROR" });
+	});
+
+	it("falls back to refresh when the cached access token in KV is corrupted", async () => {
+		await link();
+		await env.TOKENS_KV.put("gmail-access:personal", "{not-valid-encrypted-record");
+		const calls = mockGoogle({ token: okToken, gmail: okGmail });
+
+		await expect(client().get("labels")).resolves.toEqual({ labels: [] });
+		expect(calls.token).toHaveLength(1);
+		expect(calls.gmail).toHaveLength(1);
+	});
+
 	it("drops a rejected cached token, refreshes once and retries", async () => {
 		await link();
 		let gmailCalls = 0;
@@ -342,6 +368,22 @@ describe("requests", () => {
 			},
 		});
 		expect((await errorOf(client().get("labels"))).code).toBe("UPSTREAM_ERROR");
+	});
+
+	it("maps a non-JSON 403 response to UPSTREAM_ERROR", async () => {
+		mockGoogle({
+			token: okToken,
+			gmail: () => new Response("<html>Forbidden</html>", { status: 403, headers: { "Content-Type": "text/html" } }),
+		});
+		expect((await errorOf(client().get("labels"))).code).toBe("UPSTREAM_ERROR");
+	});
+
+	it.each([200, 204])("handles an empty %i response body", async (status) => {
+		mockGoogle({
+			token: okToken,
+			gmail: () => new Response(null, { status }),
+		});
+		await expect(client().post("threads/t1/modify", {})).resolves.toBeUndefined();
 	});
 });
 

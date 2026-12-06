@@ -83,6 +83,29 @@ describe("buildDraft (reply)", () => {
 		expect(headers.get("to")).toBe("other@example.com");
 		expect(headers.get("cc")).toBe("geo@example.com");
 	});
+
+	it("falls back to In-Reply-To when References is absent", () => {
+		const draft = buildDraft(
+			{ body: "x" },
+			lastMessage({
+				From: parent.From,
+				Subject: parent.Subject,
+				"Message-ID": "<m2@x>",
+				"In-Reply-To": "<m1@x>",
+			}),
+		);
+		const { headers } = parse(draft.raw);
+		expect(headers.get("in-reply-to")).toBe("<m2@x>");
+		expect(headers.get("references")).toBe("<m1@x> <m2@x>");
+	});
+
+	it("omits In-Reply-To and References when the parent has no Message-ID", () => {
+		const draft = buildDraft({ body: "x" }, lastMessage({ From: parent.From, Subject: parent.Subject }));
+		const { headers } = parse(draft.raw);
+		expect(draft.threadId).toBe("thread-1");
+		expect(headers.has("in-reply-to")).toBe(false);
+		expect(headers.has("references")).toBe(false);
+	});
 });
 
 describe("buildDraft (new email)", () => {
@@ -108,6 +131,12 @@ describe("buildDraft (new email)", () => {
 		expect(headers.get("content-type")).toBe('text/plain; charset="UTF-8"');
 		expect(headers.get("mime-version")).toBe("1.0");
 		expect(body).toBe("Hello");
+	});
+
+	it("includes Cc on a new email when provided", () => {
+		const draft = buildDraft({ body: "Hello", to: "a@example.com", cc: "b@example.com", subject: "Hi" });
+		const { headers } = parse(draft.raw);
+		expect(headers.get("cc")).toBe("b@example.com");
 	});
 });
 

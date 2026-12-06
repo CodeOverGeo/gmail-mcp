@@ -63,4 +63,25 @@ describe("getLabels", () => {
 		await getLabels(client(), env, "personal", { fresh: true });
 		expect(gmailCalls).toBe(2);
 	});
+
+	it("refetches when the cached KV entry is corrupted or unreadable", async () => {
+		await env.TOKENS_KV.put("gmail-labels:personal", "not-valid-json");
+		const labels = await getLabels(client(), env, "personal");
+		expect(labels).toEqual([
+			{ id: "INBOX", name: "INBOX", type: "system" },
+			{ id: "Label_1", name: "Jobs", type: "user" },
+		]);
+		expect(gmailCalls).toBe(1);
+	});
+
+	it("returns an empty array when Gmail omits the labels field", async () => {
+		vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+			const url = new Request(input).url;
+			if (url === "https://oauth2.googleapis.com/token") return Response.json({ access_token: "a", expires_in: 3599 });
+			if (url === "https://gmail.googleapis.com/gmail/v1/users/me/labels") return Response.json({});
+			throw new Error(`unexpected fetch: ${url}`);
+		});
+
+		expect(await getLabels(client(), env, "personal")).toEqual([]);
+	});
 });
