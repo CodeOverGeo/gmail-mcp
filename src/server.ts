@@ -12,8 +12,8 @@ import { fetchDriveAttachments, MAX_ATTACHMENTS } from "./drive";
 import { ToolError } from "./errors";
 import { type GmailMessage, type GmailThread, header } from "./gmail";
 import { GmailClient, type GmailClientOptions } from "./gmail-client";
-import { getLabels } from "./label-cache";
-import { resolveLabelChange } from "./labels";
+import { getLabels, invalidateLabels } from "./label-cache";
+import { filterAllowedLabels, resolveLabelChange, validateNewLabelName } from "./labels";
 import { extractMessage } from "./message";
 import { cleanBody, sanitizeSnippet, snippetFromText, truncate, wrapUntrusted } from "./sanitize";
 import { kvKeys } from "./token-store";
@@ -530,6 +530,52 @@ export function createServer(env: Env, options: ServerOptions = {}): McpServer {
 							}
 						: {}),
 				};
+			}),
+	);
+
+	server.registerTool(
+		"list_labels",
+		{
+			title: "List labels",
+			description: `Lists the labels available in one inbox: all user labels plus the allowed system labels (STARRED, UNREAD, IMPORTANT). Results may be cached for up to 10 minutes. ${ONE_ACCOUNT} ${UNTRUSTED}`,
+			inputSchema: z.object({ account }),
+			annotations: { readOnlyHint: true },
+		},
+		async ({ account: alias }) =>
+			run("list_labels", alias, async (gmail) => {
+				const labels = await getLabels(gmail, env, alias);
+				return { labels: filterAllowedLabels(labels) };
+			}),
+	);
+
+	server.registerTool(
+		"create_label",
+		{
+			title: "Create a label",
+			description: `Creates a new user label in one inbox. Reserved system label names (such as INBOX, TRASH, SPAM, SENT, DRAFT, STARRED, UNREAD, IMPORTANT) are refused. Label deletion is not supported. ${ONE_ACCOUNT} ${UNTRUSTED}`,
+			inputSchema: z.object({
+				account,
+				name: z.string().min(1).max(225).describe("Name for the new label (use '/' for nested labels, e.g. 'Projects/Alpha')."),
+			}),
+			annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
+		},
+		async ({ account: alias, name }) =>
+			run("create_label", alias, async (gmail) => {
+				let validatedName: string;
+				try {
+					validatedName = validateNewLabelName(name);
+				} catch (error) {
+					if (error instanceof ToolError) throw new ToolError(error.code, error.message, { ...error.details, account: alias });
+					throw error;
+				}
+
+				const created = await gmail.post<{ id: string; name: string }>("labels", {
+					name: validatedName,
+					labelListVisibility: "labelShow",
+					messageListVisibility: "show",
+				});
+				await invalidateLabels(env, alias);
+				return { id: created.id, name: created.name };
 			}),
 	);
 

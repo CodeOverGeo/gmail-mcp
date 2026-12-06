@@ -33,6 +33,8 @@ Built for day-to-day personal and professional inbox triage across desktop and m
 | `get_draft` | Returns a single draft with headers, attachment metadata (never attachment bytes), `gmail_url`, and sanitized body wrapped in `<untrusted_email>` tags |
 | `create_draft` | Creates a threaded reply draft or standalone draft in the selected account's Drafts folder, with optional Google Drive file attachments |
 | `update_draft` | Updates an existing draft's body, recipients, subject, or Google Drive file attachments without sending |
+| `list_labels` | Lists user labels plus allowed system labels (`STARRED`, `UNREAD`, `IMPORTANT`) for one inbox |
+| `create_label` | Creates a new user label in one inbox (refuses reserved system names; label deletion is not supported) |
 | `modify_labels` | Adds or removes user labels plus `STARRED`, `UNREAD`, and `IMPORTANT` |
 
 ## Tech Stack

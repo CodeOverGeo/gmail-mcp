@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { ToolError } from "../src/errors";
-import { type GmailLabel, resolveLabelChange } from "../src/labels";
+import { filterAllowedLabels, type GmailLabel, resolveLabelChange, validateNewLabelName } from "../src/labels";
 
 const labels: GmailLabel[] = [
 	{ id: "INBOX", name: "INBOX", type: "system" },
@@ -84,5 +84,59 @@ describe("resolveLabelChange", () => {
 
 	it("deduplicates repeated labels", () => {
 		expect(resolveLabelChange(labels, ["Jobs", "JOBS"], [])).toEqual({ addLabelIds: ["Label_1"], removeLabelIds: [] });
+	});
+});
+
+describe("filterAllowedLabels", () => {
+	it("keeps user labels and allowed system labels (STARRED, UNREAD, IMPORTANT) and excludes others", () => {
+		expect(filterAllowedLabels(labels)).toEqual([
+			{ id: "Label_1", name: "Jobs", type: "user" },
+			{ id: "Label_2", name: "Medical/Dr Silva", type: "user" },
+			{ id: "IMPORTANT", name: "IMPORTANT", type: "system" },
+			{ id: "STARRED", name: "STARRED", type: "system" },
+			{ id: "UNREAD", name: "UNREAD", type: "system" },
+		]);
+	});
+
+	it("returns an empty array when given no labels", () => {
+		expect(filterAllowedLabels([])).toEqual([]);
+	});
+});
+
+describe("validateNewLabelName", () => {
+	it("trims valid label names including nested labels", () => {
+		expect(validateNewLabelName("  Projects/Alpha  ")).toBe("Projects/Alpha");
+		expect(validateNewLabelName("a".repeat(225))).toBe("a".repeat(225));
+	});
+
+	it("rejects empty or whitespace-only names", () => {
+		expect(errorOf(() => validateNewLabelName("")).code).toBe("INVALID_INPUT");
+		expect(errorOf(() => validateNewLabelName("   ")).code).toBe("INVALID_INPUT");
+	});
+
+	it("rejects names longer than 225 characters", () => {
+		expect(errorOf(() => validateNewLabelName("a".repeat(226))).code).toBe("INVALID_INPUT");
+	});
+
+	it("rejects control characters", () => {
+		expect(errorOf(() => validateNewLabelName("Line1\nLine2")).code).toBe("INVALID_INPUT");
+	});
+
+	it.each([
+		"INBOX",
+		"inbox",
+		"TRASH",
+		"spam",
+		"SENT",
+		"DRAFT",
+		"DRAFTS",
+		"STARRED",
+		"UNREAD",
+		"IMPORTANT",
+		"CHAT",
+		"CATEGORY_PROMOTIONS",
+		"category_social",
+	])("refuses reserved system label name %s", (reserved) => {
+		expect(errorOf(() => validateNewLabelName(reserved)).code).toBe("LABEL_NOT_ALLOWED");
 	});
 });

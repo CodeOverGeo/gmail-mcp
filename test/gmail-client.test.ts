@@ -348,6 +348,7 @@ describe("requests", () => {
 
 	it.each([
 		[404, "NOT_FOUND"],
+		[409, "INVALID_INPUT"],
 		[400, "INVALID_INPUT"],
 		[403, "UPSTREAM_ERROR"],
 		[500, "UPSTREAM_ERROR"],

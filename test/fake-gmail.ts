@@ -130,6 +130,22 @@ export function installFakeGmail() {
 
 		if (request.method === "GET" && path === "labels") return json({ labels: state.labels });
 
+		if (request.method === "POST" && path === "labels") {
+			const payload = body as { name?: string };
+			const name = payload.name ?? "";
+			if (state.labels.some((l) => l.name.toLowerCase() === name.toLowerCase())) {
+				return json(
+					{ error: { code: 409, message: "Label name exists or conflicts", status: "ALREADY_EXISTS", errors: [] } },
+					409,
+				);
+			}
+			let n = state.labels.filter((l) => l.type === "user").length + 1;
+			while (state.labels.some((l) => l.id === `Label_${n}`)) n++;
+			const created: GmailLabel = { id: `Label_${n}`, name, type: "user" };
+			state.labels.push(created);
+			return json(created);
+		}
+
 		if (request.method === "GET" && path === "threads") {
 			const result = state.listResults.get(url.searchParams.get("q") ?? "") ?? { threads: [] };
 			return json({ ...result, resultSizeEstimate: result.threads.length });

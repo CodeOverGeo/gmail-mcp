@@ -71,15 +71,17 @@ afterEach(async () => {
 });
 
 describe("tool registry", () => {
-	it("registers the nine tools, each warning that email content is untrusted", async () => {
+	it("registers the eleven tools, each warning that email content is untrusted", async () => {
 		const { tools } = await client.listTools();
 		expect(tools.map((t) => t.name).sort()).toEqual([
 			"create_draft",
+			"create_label",
 			"find_awaiting_reply",
 			"get_draft",
 			"get_thread",
 			"list_accounts",
 			"list_drafts",
+			"list_labels",
 			"modify_labels",
 			"search_threads",
 			"update_draft",
@@ -96,7 +98,15 @@ describe("tool registry", () => {
 	it("marks read-only tools as read-only", async () => {
 		const { tools } = await client.listTools();
 		const readOnly = tools.filter((t) => t.annotations?.readOnlyHint).map((t) => t.name).sort();
-		expect(readOnly).toEqual(["find_awaiting_reply", "get_draft", "get_thread", "list_accounts", "list_drafts", "search_threads"]);
+		expect(readOnly).toEqual([
+			"find_awaiting_reply",
+			"get_draft",
+			"get_thread",
+			"list_accounts",
+			"list_drafts",
+			"list_labels",
+			"search_threads",
+		]);
 	});
 
 	it("rejects an account that isn't configured", async () => {
@@ -980,6 +990,103 @@ describe("update_draft", () => {
 	it("never calls a send endpoint", async () => {
 		await call("update_draft", { account: "personal", draft_id: "r-existing", body: "Updated." });
 		expect(gmail.requests.some((r) => r.path.split("/").includes("send"))).toBe(false);
+	});
+});
+
+describe("list_labels", () => {
+	it("returns user labels plus allowed system labels and omits forbidden system labels", async () => {
+		gmail.labels.push(
+			{ id: "IMPORTANT", name: "IMPORTANT", type: "system" },
+			{ id: "SPAM", name: "SPAM", type: "system" },
+			{ id: "SENT", name: "SENT", type: "system" },
+		);
+
+		const result = await call("list_labels", { account: "personal" });
+
+		expect(result.isError).toBe(false);
+		expect(result.data).toEqual({
+			labels: [
+				{ id: "Label_1", name: "Jobs", type: "user" },
+				{ id: "Label_2", name: "Medical", type: "user" },
+				{ id: "IMPORTANT", name: "IMPORTANT", type: "system" },
+				{ id: "STARRED", name: "STARRED", type: "system" },
+				{ id: "UNREAD", name: "UNREAD", type: "system" },
+			],
+		});
+	});
+
+	it("uses the 10-minute KV label cache on repeated calls", async () => {
+		await call("list_labels", { account: "personal" });
+		await call("list_labels", { account: "personal" });
+		expect(gmail.requests.filter((r) => r.method === "GET" && r.path === "labels")).toHaveLength(1);
+	});
+
+	it("returns ACCOUNT_NOT_LINKED for an unlinked account", async () => {
+		const result = await call("list_labels", { account: "professional" });
+		expect(result.isError).toBe(true);
+		expect(result.data).toMatchObject({ code: "ACCOUNT_NOT_LINKED", account: "professional" });
+	});
+});
+
+describe("create_label", () => {
+	it("creates a user label, sends visibility settings, and invalidates the label cache", async () => {
+		// Populate the cache first.
+		await call("list_labels", { account: "personal" });
+		expect(gmail.requests.filter((r) => r.method === "GET" && r.path === "labels")).toHaveLength(1);
+
+		const created = await call("create_label", { account: "personal", name: "  Projects/Alpha  " });
+
+		expect(created.isError).toBe(false);
+		expect(created.data).toEqual({ id: "Label_3", name: "Projects/Alpha" });
+
+		const post = gmail.requests.find((r) => r.method === "POST" && r.path === "labels")!;
+		expect(post.body).toEqual({
+			name: "Projects/Alpha",
+			labelListVisibility: "labelShow",
+			messageListVisibility: "show",
+		});
+
+		// Cache must be invalidated so the next list_labels fetches the new label.
+		expect(await env.TOKENS_KV.get("gmail-labels:personal")).toBeNull();
+		const listed = await call("list_labels", { account: "personal" });
+		expect(listed.data.labels).toContainEqual({ id: "Label_3", name: "Projects/Alpha", type: "user" });
+		expect(gmail.requests.filter((r) => r.method === "GET" && r.path === "labels")).toHaveLength(2);
+	});
+
+	it("marks create_label as non-destructive and non-idempotent", async () => {
+		const { tools } = await client.listTools();
+		const tool = tools.find((t) => t.name === "create_label")!;
+		expect(tool.annotations).toEqual({ readOnlyHint: false, destructiveHint: false, idempotentHint: false });
+	});
+
+	it.each(["TRASH", "spam", "INBOX", "SENT", "DRAFT", "STARRED", "UNREAD", "IMPORTANT", "CATEGORY_PROMOTIONS"])(
+		"refuses reserved system label name %s without calling Gmail",
+		async (name) => {
+			const result = await call("create_label", { account: "personal", name });
+			expect(result.isError).toBe(true);
+			expect(result.data).toMatchObject({ code: "LABEL_NOT_ALLOWED", account: "personal" });
+			expect(gmail.requests.filter((r) => r.method === "POST" && r.path === "labels")).toHaveLength(0);
+		},
+	);
+
+	it("rejects empty, whitespace-only, and oversized label names", async () => {
+		for (const name of ["", "   ", "a".repeat(226)]) {
+			const result = await call("create_label", { account: "personal", name });
+			expect(result.isError).toBe(true);
+		}
+		expect(gmail.requests.filter((r) => r.method === "POST" && r.path === "labels")).toHaveLength(0);
+	});
+
+	it("returns INVALID_INPUT when Gmail rejects a duplicate label name with 409", async () => {
+		const result = await call("create_label", { account: "personal", name: "Jobs" });
+		expect(result.isError).toBe(true);
+		expect(result.data).toMatchObject({ code: "INVALID_INPUT", account: "personal" });
+	});
+
+	it("returns ACCOUNT_NOT_LINKED for an unlinked account", async () => {
+		const result = await call("create_label", { account: "professional", name: "Clients" });
+		expect(result.isError).toBe(true);
+		expect(result.data).toMatchObject({ code: "ACCOUNT_NOT_LINKED", account: "professional" });
 	});
 });
 
