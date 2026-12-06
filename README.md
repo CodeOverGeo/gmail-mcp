@@ -28,6 +28,7 @@ Built for day-to-day personal and professional inbox triage across desktop and m
 | `list_accounts` | Reports link health (`ok`, `needs_relink`, `not_linked`) and relink URL per inbox alias |
 | `search_threads` | Runs Gmail search queries and returns sanitized snippets, labels, and pagination tokens |
 | `get_thread` | Returns ordered, sanitized messages in a thread with attachment metadata (never attachment bytes) |
+| `get_attachment` | Fetches and returns sanitized text content for a single text-based attachment on a message (`.txt`, `.csv`, `.md`, `.json`, `.xml`, `.yaml`, `.log`, `.tsv`, or `text/*`; 5 MB raw limit), wrapped in `<untrusted_email>` tags |
 | `find_awaiting_reply` | Filters recent inbox threads to real people awaiting a reply (excludes own replies, `List-Unsubscribe`, `Auto-Submitted`, and `noreply` senders; flags SES/SendGrid/Mailchimp transactional mail rather than dropping recruiters or clinics) |
 | `list_drafts` | Lists drafts in one inbox with recipients, subject, date, sanitized snippets, and pagination tokens |
 | `get_draft` | Returns a single draft with headers, attachment metadata (never attachment bytes), `gmail_url`, and sanitized body wrapped in `<untrusted_email>` tags |

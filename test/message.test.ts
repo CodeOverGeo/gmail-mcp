@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { extractMessage, type GmailPart } from "../src/message";
+import { decodeBase64Url, decodeTextBytes, extractAttachmentParts, extractMessage, type GmailPart } from "../src/message";
 
 function b64url(bytes: Uint8Array | string): string {
 	const data = typeof bytes === "string" ? new TextEncoder().encode(bytes) : bytes;
@@ -88,5 +88,62 @@ describe("extractMessage", () => {
 			html: undefined,
 			attachments: [],
 		});
+	});
+});
+
+describe("extractAttachmentParts", () => {
+	it("walks nested MIME parts and preserves attachmentId, inline data, and Content-Type", () => {
+		const inlineData = b64url("hello world");
+		const payload: GmailPart = {
+			mimeType: "multipart/mixed",
+			parts: [
+				{
+					mimeType: "multipart/alternative",
+					parts: [part("text/plain", "body")],
+				},
+				{
+					mimeType: "TEXT/CSV",
+					filename: "report.csv",
+					headers: [{ name: "Content-Type", value: 'text/csv; charset="ISO-8859-1"' }],
+					body: { size: 120, attachmentId: "ATT_1" },
+				},
+				{
+					mimeType: "text/plain",
+					filename: "notes.txt",
+					body: { size: 11, data: inlineData },
+				},
+			],
+		};
+
+		expect(extractAttachmentParts(payload)).toEqual([
+			{
+				filename: "report.csv",
+				mimeType: "text/csv",
+				size: 120,
+				attachmentId: "ATT_1",
+				contentType: 'text/csv; charset="ISO-8859-1"',
+			},
+			{
+				filename: "notes.txt",
+				mimeType: "text/plain",
+				size: 11,
+				data: inlineData,
+			},
+		]);
+	});
+
+	it("returns an empty array when there are no attachments", () => {
+		expect(extractAttachmentParts(part("text/plain", "just a body"))).toEqual([]);
+	});
+});
+
+describe("decodeBase64Url and decodeTextBytes", () => {
+	it("decodes base64url bytes and respects declared charset with UTF-8 fallback", () => {
+		const utf8Bytes = decodeBase64Url(b64url("Olá 😀"));
+		expect(decodeTextBytes(utf8Bytes, "text/plain; charset=utf-8")).toBe("Olá 😀");
+
+		const latin1Bytes = new Uint8Array([0x63, 0x61, 0x66, 0xe9]);
+		expect(decodeTextBytes(latin1Bytes, 'text/plain; charset="ISO-8859-1"')).toBe("café");
+		expect(decodeTextBytes(utf8Bytes, "text/plain; charset=unknown-charset")).toBe("Olá 😀");
 	});
 });

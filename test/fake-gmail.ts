@@ -5,15 +5,20 @@ import type { GmailLabel } from "../src/labels";
 const GMAIL = "https://gmail.googleapis.com/gmail/v1/users/me/";
 const DRIVE = "https://www.googleapis.com/drive/v3/";
 
+export function b64urlBytes(bytes: Uint8Array): string {
+	let binary = "";
+	for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
+	return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
 export function b64url(text: string): string {
-	return btoa(String.fromCharCode(...new TextEncoder().encode(text)))
-		.replace(/\+/g, "-")
-		.replace(/\//g, "_")
-		.replace(/=+$/, "");
+	return b64urlBytes(new TextEncoder().encode(text));
 }
 
 export function fromB64url(data: string): string {
-	return atob(data.replace(/-/g, "+").replace(/_/g, "/"));
+	const normalized = data.replace(/-/g, "+").replace(/_/g, "/");
+	const padded = normalized + "=".repeat((4 - (normalized.length % 4)) % 4);
+	return atob(padded);
 }
 
 type MessageSpec = {
@@ -23,7 +28,14 @@ type MessageSpec = {
 	internalDate?: string;
 	text?: string;
 	html?: string;
-	attachments?: { filename: string; mimeType: string; size: number }[];
+	attachments?: {
+		filename: string;
+		mimeType: string;
+		size: number;
+		attachmentId?: string;
+		data?: string;
+		contentType?: string;
+	}[];
 };
 
 export function message(threadId: string, spec: MessageSpec): GmailMessage {
@@ -31,7 +43,15 @@ export function message(threadId: string, spec: MessageSpec): GmailMessage {
 	if (spec.text !== undefined) parts.push({ mimeType: "text/plain", filename: "", body: { size: spec.text.length, data: b64url(spec.text) } });
 	if (spec.html !== undefined) parts.push({ mimeType: "text/html", filename: "", body: { size: spec.html.length, data: b64url(spec.html) } });
 	for (const a of spec.attachments ?? []) {
-		parts.push({ mimeType: a.mimeType, filename: a.filename, body: { size: a.size, attachmentId: "att" } });
+		parts.push({
+			mimeType: a.mimeType,
+			filename: a.filename,
+			...(a.contentType ? { headers: [{ name: "Content-Type", value: a.contentType }] } : {}),
+			body: {
+				size: a.size,
+				...(a.data !== undefined ? { data: a.data } : { attachmentId: a.attachmentId ?? "att" }),
+			},
+		});
 	}
 	return {
 		id: spec.id,
@@ -65,6 +85,8 @@ export function installFakeGmail() {
 		labels: [] as GmailLabel[],
 		threads: new Map<string, GmailMessage[]>(),
 		drafts: new Map<string, GmailMessage | null>(),
+		/** Attachment payloads keyed by `${messageId}/${attachmentId}`. */
+		attachments: new Map<string, { data: string; size?: number }>(),
 		driveFiles: new Map<string, FakeDriveFile>(),
 		driveError: null as { status: number; body: unknown; headers?: Record<string, string> } | null,
 		/** Results for threads.list, keyed by the exact `q`. */
@@ -171,6 +193,12 @@ export function installFakeGmail() {
 		if (request.method === "GET" && messageGet) {
 			const found = [...state.threads.values()].flat().find((m) => m.id === messageGet[1]);
 			return found ? json(found) : notFound();
+		}
+
+		const attachmentGet = /^messages\/([^/]+)\/attachments\/([^/]+)$/.exec(path);
+		if (request.method === "GET" && attachmentGet) {
+			const found = state.attachments.get(`${attachmentGet[1]}/${attachmentGet[2]}`);
+			return found ? json({ size: found.size ?? fromB64url(found.data).length, data: found.data }) : notFound();
 		}
 
 		const modify = /^threads\/([^/]+)\/modify$/.exec(path);
