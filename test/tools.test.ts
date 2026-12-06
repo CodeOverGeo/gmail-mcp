@@ -968,6 +968,140 @@ describe("create_draft", () => {
 		const plain = await call("create_draft", { account: "personal", reply_to_thread_id: "t1", body: "x" });
 		expect(plain.isError).toBe(false);
 	});
+
+	it("exposes optional drive_account with the same enum and documents explicit cross-account use", async () => {
+		const { tools } = await client.listTools();
+		const tool = tools.find((t) => t.name === "create_draft")!;
+		const schema = tool.inputSchema as {
+			properties: Record<string, { enum?: string[]; description?: string }>;
+			required: string[];
+		};
+		expect(schema.required).not.toContain("drive_account");
+		expect(schema.properties.drive_account.enum).toEqual(["personal", "professional"]);
+		expect(schema.properties.drive_account.description).toMatch(/explicitly/i);
+		expect(tool.description).toMatch(/drive_account/i);
+	});
+
+	it("defaults Drive requests to account when drive_account is omitted", async () => {
+		const pdfBytes = new Uint8Array([0x25, 0x50, 0x44, 0x46]);
+		gmail.driveFiles.set("file-same", { name: "Notes", mimeType: "application/pdf", bytes: pdfBytes });
+
+		const result = await call("create_draft", {
+			account: "personal",
+			reply_to_thread_id: "t1",
+			body: "See attached.",
+			drive_file_ids: ["file-same"],
+		});
+
+		expect(result.isError).toBe(false);
+		expect(gmail.driveRequests.length).toBeGreaterThan(0);
+		for (const req of gmail.driveRequests) {
+			expect(req.authorization).toBe("Bearer ya29.refresh-personal");
+		}
+	});
+
+	it("fetches Drive attachments from drive_account when it differs from account", async () => {
+		await link("professional", "alex.work@example.com");
+		const pdfBytes = new Uint8Array([0x25, 0x50, 0x44, 0x46]);
+		gmail.driveFiles.set("work-file-1", { name: "Report", mimeType: "application/pdf", bytes: pdfBytes });
+
+		const result = await call("create_draft", {
+			account: "personal",
+			drive_account: "professional",
+			reply_to_thread_id: "t1",
+			body: "Attached from work Drive.",
+			drive_file_ids: ["work-file-1"],
+		});
+
+		expect(result.isError).toBe(false);
+		expect(result.data.gmail_url).toBe("https://mail.google.com/mail/u/alex.personal@example.com/#drafts?compose=m-draft-1");
+		expect(result.data.attachments).toEqual([
+			{ file_id: "work-file-1", filename: "Report.pdf", mime_type: "application/pdf", size: 4 },
+		]);
+		expect(gmail.driveRequests.length).toBeGreaterThan(0);
+		for (const req of gmail.driveRequests) {
+			expect(req.authorization).toBe("Bearer ya29.refresh-professional");
+		}
+		const post = gmail.requests.find((r) => r.method === "POST" && r.path === "drafts")!;
+		expect(post.authorization).toBe("Bearer ya29.refresh-personal");
+	});
+
+	it("reports ACCOUNT_NOT_LINKED with drive_account relink_url when drive_account is not linked", async () => {
+		const result = await call("create_draft", {
+			account: "personal",
+			drive_account: "professional",
+			reply_to_thread_id: "t1",
+			body: "x",
+			drive_file_ids: ["work-file-1"],
+		});
+
+		expect(result.isError).toBe(true);
+		expect(result.data).toMatchObject({
+			code: "ACCOUNT_NOT_LINKED",
+			account: "professional",
+			relink_url: "https://mcp.example.com/link/professional",
+		});
+		expect(gmail.requests.filter((r) => r.path === "drafts")).toHaveLength(0);
+	});
+
+	it("reports ACCOUNT_NEEDS_RELINK with drive_account relink_url on missing Drive scope", async () => {
+		await link("professional", "alex.work@example.com");
+		gmail.driveError = {
+			status: 403,
+			body: { error: { code: 403, errors: [{ reason: "insufficientPermissions" }] } },
+		};
+
+		const result = await call("create_draft", {
+			account: "personal",
+			drive_account: "professional",
+			reply_to_thread_id: "t1",
+			body: "x",
+			drive_file_ids: ["work-file-1"],
+		});
+
+		expect(result.isError).toBe(true);
+		expect(result.data).toMatchObject({
+			code: "ACCOUNT_NEEDS_RELINK",
+			account: "professional",
+			relink_url: "https://mcp.example.com/link/professional",
+		});
+		expect(gmail.requests.filter((r) => r.path === "drafts")).toHaveLength(0);
+	});
+
+	it("attributes fetchDriveAttachments INVALID_INPUT errors to drive_account", async () => {
+		await link("professional", "alex.work@example.com");
+		gmail.driveFiles.set("work-folder", {
+			name: "Shared",
+			mimeType: "application/vnd.google-apps.folder",
+			bytes: new Uint8Array(),
+		});
+
+		const result = await call("create_draft", {
+			account: "personal",
+			drive_account: "professional",
+			reply_to_thread_id: "t1",
+			body: "x",
+			drive_file_ids: ["work-folder"],
+		});
+
+		expect(result.isError).toBe(true);
+		expect(result.data).toMatchObject({ code: "INVALID_INPUT", account: "professional" });
+		expect(gmail.requests.filter((r) => r.path === "drafts")).toHaveLength(0);
+	});
+
+	it("rejects an invalid drive_account at schema validation", async () => {
+		const result = await call("create_draft", {
+			account: "personal",
+			drive_account: "unknown",
+			reply_to_thread_id: "t1",
+			body: "x",
+			drive_file_ids: ["file-1"],
+		});
+
+		expect(result.isError).toBe(true);
+		expect(gmail.requests).toHaveLength(0);
+		expect(gmail.driveRequests).toHaveLength(0);
+	});
 });
 
 describe("update_draft", () => {
@@ -1058,6 +1192,134 @@ describe("update_draft", () => {
 	it("never calls a send endpoint", async () => {
 		await call("update_draft", { account: "personal", draft_id: "r-existing", body: "Updated." });
 		expect(gmail.requests.some((r) => r.path.split("/").includes("send"))).toBe(false);
+	});
+
+	it("exposes optional drive_account with the same enum and documents explicit cross-account use", async () => {
+		const { tools } = await client.listTools();
+		const tool = tools.find((t) => t.name === "update_draft")!;
+		const schema = tool.inputSchema as {
+			properties: Record<string, { enum?: string[]; description?: string }>;
+			required: string[];
+		};
+		expect(schema.required).not.toContain("drive_account");
+		expect(schema.properties.drive_account.enum).toEqual(["personal", "professional"]);
+		expect(schema.properties.drive_account.description).toMatch(/explicitly/i);
+		expect(tool.description).toMatch(/drive_account/i);
+	});
+
+	it("defaults Drive requests to account when drive_account is omitted", async () => {
+		const pdfBytes = new Uint8Array([0x25, 0x50, 0x44, 0x46]);
+		gmail.driveFiles.set("rx-same", { name: "Prescription", mimeType: "application/pdf", bytes: pdfBytes });
+
+		const result = await call("update_draft", {
+			account: "personal",
+			draft_id: "r-existing",
+			drive_file_ids: ["rx-same"],
+		});
+
+		expect(result.isError).toBe(false);
+		expect(gmail.driveRequests.length).toBeGreaterThan(0);
+		for (const req of gmail.driveRequests) {
+			expect(req.authorization).toBe("Bearer ya29.refresh-personal");
+		}
+	});
+
+	it("fetches Drive attachments from drive_account when it differs from account", async () => {
+		await link("professional", "alex.work@example.com");
+		const pdfBytes = new Uint8Array([0x25, 0x50, 0x44, 0x46]);
+		gmail.driveFiles.set("work-rx", { name: "Work Form", mimeType: "application/pdf", bytes: pdfBytes });
+
+		const result = await call("update_draft", {
+			account: "personal",
+			drive_account: "professional",
+			draft_id: "r-existing",
+			drive_file_ids: ["work-rx"],
+		});
+
+		expect(result.isError).toBe(false);
+		expect(result.data.gmail_url).toBe("https://mail.google.com/mail/u/alex.personal@example.com/#drafts?compose=m-draft-updated");
+		expect(result.data.attachments).toEqual([
+			{ file_id: "work-rx", filename: "Work Form.pdf", mime_type: "application/pdf", size: 4 },
+		]);
+		expect(gmail.driveRequests.length).toBeGreaterThan(0);
+		for (const req of gmail.driveRequests) {
+			expect(req.authorization).toBe("Bearer ya29.refresh-professional");
+		}
+		const put = gmail.requests.find((r) => r.method === "PUT" && r.path === "drafts/r-existing")!;
+		expect(put.authorization).toBe("Bearer ya29.refresh-personal");
+	});
+
+	it("reports ACCOUNT_NOT_LINKED with drive_account relink_url when drive_account is not linked", async () => {
+		const result = await call("update_draft", {
+			account: "personal",
+			drive_account: "professional",
+			draft_id: "r-existing",
+			drive_file_ids: ["work-rx"],
+		});
+
+		expect(result.isError).toBe(true);
+		expect(result.data).toMatchObject({
+			code: "ACCOUNT_NOT_LINKED",
+			account: "professional",
+			relink_url: "https://mcp.example.com/link/professional",
+		});
+		expect(gmail.requests.filter((r) => r.method === "PUT")).toHaveLength(0);
+	});
+
+	it("reports ACCOUNT_NEEDS_RELINK with drive_account relink_url on missing Drive scope", async () => {
+		await link("professional", "alex.work@example.com");
+		gmail.driveError = {
+			status: 403,
+			body: { error: { code: 403, errors: [{ reason: "insufficientPermissions" }] } },
+		};
+
+		const result = await call("update_draft", {
+			account: "personal",
+			drive_account: "professional",
+			draft_id: "r-existing",
+			drive_file_ids: ["work-rx"],
+		});
+
+		expect(result.isError).toBe(true);
+		expect(result.data).toMatchObject({
+			code: "ACCOUNT_NEEDS_RELINK",
+			account: "professional",
+			relink_url: "https://mcp.example.com/link/professional",
+		});
+		expect(gmail.requests.filter((r) => r.method === "PUT")).toHaveLength(0);
+	});
+
+	it("attributes fetchDriveAttachments INVALID_INPUT errors to drive_account", async () => {
+		await link("professional", "alex.work@example.com");
+		gmail.driveFiles.set("work-folder", {
+			name: "Shared",
+			mimeType: "application/vnd.google-apps.folder",
+			bytes: new Uint8Array(),
+		});
+
+		const result = await call("update_draft", {
+			account: "personal",
+			drive_account: "professional",
+			draft_id: "r-existing",
+			drive_file_ids: ["work-folder"],
+		});
+
+		expect(result.isError).toBe(true);
+		expect(result.data).toMatchObject({ code: "INVALID_INPUT", account: "professional" });
+		expect(gmail.requests.filter((r) => r.method === "PUT")).toHaveLength(0);
+	});
+
+	it("rejects an invalid drive_account at schema validation", async () => {
+		const result = await call("update_draft", {
+			account: "personal",
+			drive_account: "unknown",
+			draft_id: "r-existing",
+			drive_file_ids: ["file-1"],
+		});
+
+		expect(result.isError).toBe(true);
+		expect(gmail.requests).toHaveLength(0);
+		expect(gmail.driveRequests).toHaveLength(0);
 	});
 });
 

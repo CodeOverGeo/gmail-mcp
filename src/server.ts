@@ -47,7 +47,9 @@ const driveFileIds = z
 	.array(driveFileId)
 	.max(MAX_ATTACHMENTS)
 	.optional()
-	.describe("Optional Google Drive file IDs from the same account to attach (max 10 files, 5 MB total; Google Docs/Sheets/Slides are exported as PDF).");
+	.describe(
+		"Optional Google Drive file IDs to attach (max 10 files, 5 MB total; Google Docs/Sheets/Slides are exported as PDF). Fetched from drive_account when provided, otherwise from account.",
+	);
 const labelNames = z.array(z.string().min(1).max(225)).max(20).default([]);
 
 /**
@@ -92,6 +94,12 @@ export function createServer(env: Env, options: ServerOptions = {}): McpServer {
 	const accounts = parseAccounts(env.ACCOUNTS);
 	const aliases = Object.keys(accounts) as [string, ...string[]];
 	const account = z.enum(aliases).describe(`Which inbox to use: ${aliases.map((a) => `"${a}" (${accounts[a]})`).join(", ")}.`);
+	const driveAccount = z
+		.enum(aliases)
+		.optional()
+		.describe(
+			`Optional account alias whose Google Drive holds drive_file_ids (${aliases.map((a) => `"${a}" (${accounts[a]})`).join(", ")}). Defaults to account when omitted. Only set this when the user explicitly asks to attach a file from a different linked account's Google Drive.`,
+		);
 	const log = options.log ?? ((entry) => console.log(JSON.stringify(entry)));
 
 	const server = new McpServer({ name: "Gmail MCP", version: "0.1.0" });
@@ -117,6 +125,26 @@ export function createServer(env: Env, options: ServerOptions = {}): McpServer {
 
 	const getThread = (gmail: GmailClient, id: string, query: Record<string, string | string[]>) =>
 		gmail.get<GmailThread>(`threads/${id}`, query);
+
+	const loadDriveAttachments = async (
+		tool: string,
+		gmail: GmailClient,
+		alias: string,
+		driveAccountAlias: string | undefined,
+		fileIds: string[] | undefined,
+	) => {
+		if (!fileIds?.length) return [];
+		const driveAlias = driveAccountAlias ?? alias;
+		const driveClient = driveAlias === alias ? gmail : new GmailClient(env, driveAlias, { tool, sleep: options.sleep, log });
+		try {
+			return await fetchDriveAttachments(driveClient, fileIds);
+		} catch (error) {
+			if (error instanceof ToolError) {
+				throw new ToolError(error.code, error.message, { account: driveAlias, ...error.details });
+			}
+			throw error;
+		}
+	};
 
 	server.registerTool(
 		"list_accounts",
@@ -412,7 +440,7 @@ export function createServer(env: Env, options: ServerOptions = {}): McpServer {
 		"create_draft",
 		{
 			title: "Create a draft",
-			description: `Creates a Gmail draft; it never sends anything. With reply_to_thread_id, drafts a threaded reply in that thread's account (to defaults to the last message's Reply-To or From; the subject is always "Re: <original>"). Pass reply_all: true with reply_to_thread_id to populate Cc from the last message's To and Cc headers, excluding this account and any To recipients (explicit cc addresses are appended and deduplicated). Without reply_to_thread_id, drafts a new email and needs to and subject; only do this in an account the user explicitly named, never a guessed one. Plain-text body, with optional Bcc and Google Drive file attachments from the same account. ${UNTRUSTED}`,
+			description: `Creates a Gmail draft; it never sends anything. With reply_to_thread_id, drafts a threaded reply in that thread's account (to defaults to the last message's Reply-To or From; the subject is always "Re: <original>"). Pass reply_all: true with reply_to_thread_id to populate Cc from the last message's To and Cc headers, excluding this account and any To recipients (explicit cc addresses are appended and deduplicated). Without reply_to_thread_id, drafts a new email and needs to and subject; only do this in an account the user explicitly named, never a guessed one. Plain-text body, with optional Bcc and Google Drive file attachments (fetched from account by default; only set drive_account when the user explicitly asks to attach a file from a different linked account's Google Drive). ${UNTRUSTED}`,
 			inputSchema: z.object({
 				account,
 				body: z.string().min(1).max(100_000).describe("Plain-text message body."),
@@ -426,10 +454,11 @@ export function createServer(env: Env, options: ServerOptions = {}): McpServer {
 				bcc: z.string().max(2000).optional().describe("Optional Bcc recipients."),
 				subject: z.string().max(998).optional().describe("New emails only."),
 				drive_file_ids: driveFileIds,
+				drive_account: driveAccount,
 			}),
 			annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
 		},
-		async ({ account: alias, body, reply_to_thread_id, reply_all, to, cc, bcc, subject, drive_file_ids }) =>
+		async ({ account: alias, body, reply_to_thread_id, reply_all, to, cc, bcc, subject, drive_file_ids, drive_account }) =>
 			run("create_draft", alias, async (gmail) => {
 				if (reply_all && !reply_to_thread_id) {
 					throw new ToolError("INVALID_INPUT", "`reply_all` can only be used with `reply_to_thread_id`.", { account: alias });
@@ -450,10 +479,10 @@ export function createServer(env: Env, options: ServerOptions = {}): McpServer {
 					}
 				}
 
+				const attachments = await loadDriveAttachments("create_draft", gmail, alias, drive_account, drive_file_ids);
+
 				let draft: ReturnType<typeof buildDraft>;
-				let attachments: Awaited<ReturnType<typeof fetchDriveAttachments>> = [];
 				try {
-					attachments = drive_file_ids?.length ? await fetchDriveAttachments(gmail, drive_file_ids) : [];
 					draft = buildDraft(
 						{ body, to, cc, bcc, subject, replyAll: reply_all, selfEmail: accounts[alias], attachments },
 						replyTo,
@@ -488,7 +517,7 @@ export function createServer(env: Env, options: ServerOptions = {}): McpServer {
 		"update_draft",
 		{
 			title: "Update a draft",
-			description: `Updates an existing Gmail draft; it never sends anything. Preserves the draft's thread linkage, reply headers, recipients, subject, and body unless overridden. Passing drive_file_ids attaches those Google Drive files from the same account (replacing any previous attachments on the draft). ${ONE_ACCOUNT} ${UNTRUSTED}`,
+			description: `Updates an existing Gmail draft; it never sends anything. Preserves the draft's thread linkage, reply headers, recipients, subject, and body unless overridden. Passing drive_file_ids attaches those Google Drive files (replacing any previous attachments on the draft), fetched from account by default; only set drive_account when the user explicitly asks to attach a file from a different linked account's Google Drive. ${ONE_ACCOUNT} ${UNTRUSTED}`,
 			inputSchema: z.object({
 				account,
 				draft_id: draftId,
@@ -498,10 +527,11 @@ export function createServer(env: Env, options: ServerOptions = {}): McpServer {
 				bcc: z.string().max(2000).optional().describe("Replacement Bcc header. Pass empty string to clear, or omit to keep existing."),
 				subject: z.string().max(998).optional().describe("Replacement subject. Omit to keep the existing subject."),
 				drive_file_ids: driveFileIds,
+				drive_account: driveAccount,
 			}),
 			annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
 		},
-		async ({ account: alias, draft_id, body, to, cc, bcc, subject, drive_file_ids }) =>
+		async ({ account: alias, draft_id, body, to, cc, bcc, subject, drive_file_ids, drive_account }) =>
 			run("update_draft", alias, async (gmail) => {
 				const existing = await gmail.get<{ id: string; message?: GmailMessage }>(`drafts/${draft_id}`, { format: "full" });
 				if (!existing.message) {
@@ -514,10 +544,10 @@ export function createServer(env: Env, options: ServerOptions = {}): McpServer {
 					existingBody = extracted.text !== undefined ? extracted.text : await cleanBody(extracted);
 				}
 
+				const attachments = await loadDriveAttachments("update_draft", gmail, alias, drive_account, drive_file_ids);
+
 				let draft: ReturnType<typeof buildUpdatedDraft>;
-				let attachments: Awaited<ReturnType<typeof fetchDriveAttachments>> = [];
 				try {
-					attachments = drive_file_ids?.length ? await fetchDriveAttachments(gmail, drive_file_ids) : [];
 					draft = buildUpdatedDraft({ body, to, cc, bcc, subject, attachments }, existing.message, existingBody);
 				} catch (error) {
 					if (error instanceof ToolError) throw new ToolError(error.code, error.message, { account: alias, ...error.details });
