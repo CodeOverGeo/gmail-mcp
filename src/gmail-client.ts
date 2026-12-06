@@ -288,6 +288,8 @@ export class GmailClient {
 				error = this.needsRelink();
 			} else if (response.status === 404) {
 				error = this.error("NOT_FOUND", "Gmail couldn't find that thread or message.");
+			} else if (response.status === 409) {
+				error = this.error("INVALID_INPUT", "Gmail rejected the request because a resource with that name already exists.");
 			} else if (response.status === 400) {
 				error = this.error("INVALID_INPUT", "Gmail rejected the request as invalid.");
 			} else {

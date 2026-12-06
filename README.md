@@ -31,6 +31,8 @@ Built for day-to-day personal and professional inbox triage across desktop and m
 | `find_awaiting_reply` | Filters recent inbox threads to real people awaiting a reply (excludes own replies, `List-Unsubscribe`, `Auto-Submitted`, and `noreply` senders; flags SES/SendGrid/Mailchimp transactional mail rather than dropping recruiters or clinics) |
 | `create_draft` | Creates a threaded reply draft or standalone draft in the selected account's Drafts folder, with optional Google Drive file attachments |
 | `update_draft` | Updates an existing draft's body, recipients, subject, or Google Drive file attachments without sending |
+| `list_labels` | Lists user labels plus allowed system labels (`STARRED`, `UNREAD`, `IMPORTANT`) for one inbox |
+| `create_label` | Creates a new user label in one inbox (refuses reserved system names; label deletion is not supported) |
 | `modify_labels` | Adds or removes user labels plus `STARRED`, `UNREAD`, and `IMPORTANT` |
 
 ## Tech Stack

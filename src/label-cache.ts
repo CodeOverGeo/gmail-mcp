@@ -34,3 +34,7 @@ export async function getLabels(
 	});
 	return labels;
 }
+
+export async function invalidateLabels(env: Pick<Env, "TOKENS_KV">, alias: string): Promise<void> {
+	await env.TOKENS_KV.delete(kvKeys.labels(alias));
+}

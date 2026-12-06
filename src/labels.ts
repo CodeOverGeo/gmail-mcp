@@ -1,6 +1,6 @@
 /**
- * Label allowlist for `modify_labels` (SPEC §7). Pure: takes the account's
- * `labels.list` result and the requested names, returns label IDs or throws.
+ * Label allowlist and validation for `list_labels`, `create_label`, and `modify_labels` (SPEC §7).
+ * Pure: operates on label names and `labels.list` results, returning filtered/resolved values or throwing.
  */
 import { ToolError } from "./errors";
 
@@ -15,9 +15,54 @@ export type LabelChange = {
 	removeLabelIds: string[];
 };
 
+const MAX_LABEL_NAME_LENGTH = 225;
 const ALLOWED_SYSTEM = new Set(["STARRED", "UNREAD", "IMPORTANT"]);
 const FORBIDDEN_ADD = new Set(["TRASH", "SPAM"]);
 const FORBIDDEN_REMOVE = new Set(["INBOX"]);
+const RESERVED_LABEL_NAMES = new Set([
+	"INBOX",
+	"SENT",
+	"DRAFT",
+	"DRAFTS",
+	"TRASH",
+	"SPAM",
+	"STARRED",
+	"UNREAD",
+	"IMPORTANT",
+	"CHAT",
+	"SNOOZED",
+	"SCHEDULED",
+	"ALL",
+]);
+
+/** Returns user labels plus the allowed system labels (STARRED, UNREAD, IMPORTANT), sorted deterministically. */
+export function filterAllowedLabels(labels: GmailLabel[]): GmailLabel[] {
+	return labels
+		.filter((l) => l.type === "user" || ALLOWED_SYSTEM.has(l.id))
+		.sort((a, b) => (a.type === b.type ? a.name.localeCompare(b.name) : a.type === "user" ? -1 : 1));
+}
+
+/** Validates and trims a new user label name, refusing empty, oversized, or reserved system names. */
+export function validateNewLabelName(raw: string): string {
+	const name = raw.trim();
+	if (name.length === 0) {
+		throw new ToolError("INVALID_INPUT", "Label name cannot be empty.");
+	}
+	if (name.length > MAX_LABEL_NAME_LENGTH) {
+		throw new ToolError("INVALID_INPUT", `Label name must be ${MAX_LABEL_NAME_LENGTH} characters or fewer.`);
+	}
+	if (/[\r\n\0]/.test(name)) {
+		throw new ToolError("INVALID_INPUT", "Label name cannot contain control characters.");
+	}
+	const upper = name.toUpperCase();
+	if (RESERVED_LABEL_NAMES.has(upper) || upper.startsWith("CATEGORY_")) {
+		throw new ToolError(
+			"LABEL_NOT_ALLOWED",
+			`"${name}" is a reserved system label name and cannot be created.`,
+		);
+	}
+	return name;
+}
 
 function find(labels: GmailLabel[], name: string): GmailLabel | undefined {
 	const upper = name.toUpperCase();
