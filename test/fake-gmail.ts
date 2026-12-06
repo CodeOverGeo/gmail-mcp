@@ -3,12 +3,51 @@ import type { GmailMessage, GmailPart } from "../src/gmail";
 import type { GmailLabel } from "../src/labels";
 
 const GMAIL = "https://gmail.googleapis.com/gmail/v1/users/me/";
+const GMAIL_UPLOAD = "https://gmail.googleapis.com/upload/gmail/v1/users/me/";
 const DRIVE = "https://www.googleapis.com/drive/v3/";
 
 export function b64urlBytes(bytes: Uint8Array): string {
 	let binary = "";
-	for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
+	const chunkSize = 0x8000;
+	for (let i = 0; i < bytes.length; i += chunkSize) {
+		binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+	}
 	return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+export function parseMultipartRelated(contentType: string, rawBody: string): { metadata: unknown; rfc822: string } {
+	const match = /^multipart\/related;\s*boundary=(?:"([^"]+)"|([^\s;]+))$/i.exec(contentType.trim());
+	if (!match) {
+		throw new Error(`Invalid multipart/related Content-Type: ${contentType}`);
+	}
+	const boundary = match[1] ?? match[2];
+	const open = `--${boundary}\r\n`;
+	const close = `\r\n--${boundary}--`;
+	if (!rawBody.startsWith(open) || !rawBody.endsWith(close)) {
+		throw new Error("Multipart body missing expected boundary framing");
+	}
+	const inner = rawBody.slice(open.length, rawBody.length - close.length);
+	const parts = inner.split(`\r\n--${boundary}\r\n`);
+	if (parts.length !== 2) {
+		throw new Error(`Expected 2 multipart/related parts, got ${parts.length}`);
+	}
+
+	const splitPart = (part: string) => {
+		const sep = part.indexOf("\r\n\r\n");
+		if (sep === -1) throw new Error("Multipart part missing header/body separator");
+		return { headers: part.slice(0, sep), body: part.slice(sep + 4) };
+	};
+
+	const part1 = splitPart(parts[0]);
+	if (!/^Content-Type:\s*application\/json/im.test(part1.headers)) {
+		throw new Error(`Expected application/json part 1, got: ${part1.headers}`);
+	}
+	const part2 = splitPart(parts[1]);
+	if (!/^Content-Type:\s*message\/rfc822/im.test(part2.headers)) {
+		throw new Error(`Expected message/rfc822 part 2, got: ${part2.headers}`);
+	}
+
+	return { metadata: JSON.parse(part1.body), rfc822: part2.body };
 }
 
 export function b64url(text: string): string {
@@ -92,6 +131,16 @@ export function installFakeGmail() {
 		/** Results for threads.list, keyed by the exact `q`. */
 		listResults: new Map<string, { threads: { id: string; snippet: string }[]; nextPageToken?: string }>(),
 		requests: [] as { method: string; path: string; params: URLSearchParams; body?: unknown; authorization: string | null }[],
+		uploadRequests: [] as {
+			method: string;
+			path: string;
+			params: URLSearchParams;
+			contentType: string;
+			metadata: unknown;
+			rfc822: string;
+			rawBody: string;
+			authorization: string | null;
+		}[],
 		driveRequests: [] as { method: string; path: string; params: URLSearchParams; authorization: string | null }[],
 		inFlight: 0,
 		peakInFlight: 0,
@@ -149,6 +198,37 @@ export function installFakeGmail() {
 				});
 			}
 			throw new Error(`fake Drive has no route for ${request.method} ${path}`);
+		}
+
+		if (request.url.startsWith(GMAIL_UPLOAD)) {
+			const path = url.pathname.slice("/upload/gmail/v1/users/me/".length);
+			if (url.searchParams.get("uploadType") !== "multipart") {
+				return json({ error: { code: 400, message: "Expected uploadType=multipart", errors: [] } }, 400);
+			}
+			const contentType = request.headers.get("Content-Type") ?? "";
+			const rawBody = new TextDecoder().decode(await request.arrayBuffer());
+			const { metadata, rfc822 } = parseMultipartRelated(contentType, rawBody);
+			state.uploadRequests.push({
+				method: request.method,
+				path,
+				params: url.searchParams,
+				contentType,
+				metadata,
+				rfc822,
+				rawBody,
+				authorization: request.headers.get("Authorization"),
+			});
+
+			const draftMeta = metadata as { message?: { threadId?: string } };
+			if (request.method === "POST" && path === "drafts") {
+				return json({ id: "r-draft-1", message: { id: "m-draft-1", threadId: draftMeta.message?.threadId ?? "t-new" } });
+			}
+			const draftPut = /^drafts\/([^/]+)$/.exec(path);
+			if (request.method === "PUT" && draftPut) {
+				if (!state.drafts.has(draftPut[1])) return notFound();
+				return json({ id: draftPut[1], message: { id: "m-draft-updated", threadId: draftMeta.message?.threadId ?? "t-new" } });
+			}
+			throw new Error(`fake Gmail upload has no route for ${request.method} ${path}`);
 		}
 
 		if (!request.url.startsWith(GMAIL)) throw new Error(`unexpected fetch: ${request.url}`);

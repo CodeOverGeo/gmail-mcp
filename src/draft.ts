@@ -33,8 +33,10 @@ export type UpdateDraftInput = {
 };
 
 export type DraftMessage = {
-	/** base64url-encoded RFC 2822 message, for the Gmail `raw` field. */
-	raw: string;
+	/** Raw RFC 2822 message (ASCII), used directly for multipart media uploads. */
+	rfc822: string;
+	/** Lazily computed base64url-encoded RFC 2822 message, for the Gmail JSON `raw` field. */
+	readonly raw: string;
 	threadId?: string;
 };
 
@@ -277,6 +279,18 @@ function base64url(ascii: string): string {
 	return btoa(ascii).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
 
+function makeDraftMessage(rfc822: string, threadId?: string): DraftMessage {
+	let cachedRaw: string | undefined;
+	return {
+		rfc822,
+		get raw(): string {
+			cachedRaw ??= base64url(rfc822);
+			return cachedRaw;
+		},
+		threadId,
+	};
+}
+
 /**
  * With `replyTo` (the thread's last message), builds a threaded reply.
  * Without it, builds a new email, which requires `to` and `subject`.
@@ -316,7 +330,7 @@ export function buildDraft(input: DraftInput, replyTo?: GmailMessage): DraftMess
 	}
 
 	const message = assembleMessage(headers, input.body, input.attachments);
-	return { raw: base64url(message), threadId };
+	return makeDraftMessage(message, threadId);
 }
 
 /**
@@ -354,5 +368,5 @@ export function buildUpdatedDraft(
 	if (references) headers.push(["References", headerValue(references)]);
 
 	const message = assembleMessage(headers, body, input.attachments);
-	return { raw: base64url(message), threadId: existing.threadId };
+	return makeDraftMessage(message, existing.threadId);
 }

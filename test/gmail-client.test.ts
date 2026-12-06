@@ -3,15 +3,17 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ToolError } from "../src/errors";
 import { GmailClient, type LogEntry } from "../src/gmail-client";
 import { loadLinkedAccount, saveLinkedAccount } from "../src/token-store";
+import { parseMultipartRelated } from "./fake-gmail";
 
 const TOKEN_URL = "https://oauth2.googleapis.com/token";
 const GMAIL = "https://gmail.googleapis.com/gmail/v1/users/me/";
+const GMAIL_UPLOAD = "https://gmail.googleapis.com/upload/gmail/v1/users/me/";
 
 type Route = (request: Request) => Response | Promise<Response>;
 
 /** Routes fetches to Google's token endpoint and the Gmail API; anything else fails the test. */
-function mockGoogle({ token, gmail }: { token?: Route; gmail?: Route }) {
-	const calls = { token: [] as Request[], gmail: [] as Request[] };
+function mockGoogle({ token, gmail, upload }: { token?: Route; gmail?: Route; upload?: Route }) {
+	const calls = { token: [] as Request[], gmail: [] as Request[], upload: [] as Request[] };
 	vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
 		const request = new Request(input, init);
 		if (request.url === TOKEN_URL && token) {
@@ -21,6 +23,10 @@ function mockGoogle({ token, gmail }: { token?: Route; gmail?: Route }) {
 		if (request.url.startsWith(GMAIL) && gmail) {
 			calls.gmail.push(request.clone());
 			return gmail(request);
+		}
+		if (request.url.startsWith(GMAIL_UPLOAD) && upload) {
+			calls.upload.push(request.clone());
+			return upload(request);
 		}
 		throw new Error(`unexpected fetch: ${request.method} ${request.url}`);
 	});
@@ -385,6 +391,103 @@ describe("requests", () => {
 			gmail: () => new Response(null, { status }),
 		});
 		await expect(client().post("threads/t1/modify", {})).resolves.toBeUndefined();
+	});
+});
+
+describe("uploadMultipart", () => {
+	beforeEach(() => link());
+
+	it("POSTs and PUTs multipart/related payloads to the Gmail upload endpoint", async () => {
+		const okDraft: Route = () => Response.json({ id: "r-1", message: { id: "m-1", threadId: "t-1" } });
+		const calls = mockGoogle({ token: okToken, upload: okDraft });
+		const rfc822 = "To: alice@example.com\r\nSubject: Report\r\n\r\nHello world";
+
+		await client().uploadMultipart("POST", "drafts", { message: { threadId: "t-1" } }, rfc822);
+		await client().uploadMultipart("PUT", "drafts/r-1", { message: {} }, rfc822);
+
+		expect(calls.upload).toHaveLength(2);
+
+		const postUrl = new URL(calls.upload[0].url);
+		expect(calls.upload[0].method).toBe("POST");
+		expect(postUrl.pathname).toBe("/upload/gmail/v1/users/me/drafts");
+		expect(postUrl.searchParams.get("uploadType")).toBe("multipart");
+		const postParsed = parseMultipartRelated(
+			calls.upload[0].headers.get("content-type") ?? "",
+			new TextDecoder().decode(await calls.upload[0].arrayBuffer()),
+		);
+		expect(postParsed.metadata).toEqual({ message: { threadId: "t-1" } });
+		expect(postParsed.rfc822).toBe(rfc822);
+
+		const putUrl = new URL(calls.upload[1].url);
+		expect(calls.upload[1].method).toBe("PUT");
+		expect(putUrl.pathname).toBe("/upload/gmail/v1/users/me/drafts/r-1");
+		expect(putUrl.searchParams.get("uploadType")).toBe("multipart");
+		const putParsed = parseMultipartRelated(
+			calls.upload[1].headers.get("content-type") ?? "",
+			new TextDecoder().decode(await calls.upload[1].arrayBuffer()),
+		);
+		expect(putParsed.metadata).toEqual({ message: {} });
+		expect(putParsed.rfc822).toBe(rfc822);
+	});
+
+	it.each(["drafts/send", "messages/send", "/messages/send", "drafts/send?x=1", "messages/abc/../send"])(
+		"refuses to upload to a send endpoint: %s",
+		async (path) => {
+			const calls = mockGoogle({ token: okToken, upload: okGmail });
+			await expect(client().uploadMultipart("POST", path, {}, "raw")).rejects.toThrow(/send/i);
+			expect(calls.upload).toHaveLength(0);
+			expect(calls.token).toHaveLength(0);
+		},
+	);
+
+	it.each(["../profile", "drafts/a b", "https://evil.example/x"])("refuses odd upload paths: %s", async (path) => {
+		const calls = mockGoogle({ token: okToken, upload: okGmail });
+		await expect(client().uploadMultipart("POST", path, {}, "raw")).rejects.toThrow();
+		expect(calls.upload).toHaveLength(0);
+	});
+
+	it("drops a rejected cached token on upload, refreshes once, and retries", async () => {
+		let uploadCalls = 0;
+		const calls = mockGoogle({
+			token: okToken,
+			gmail: okGmail,
+			upload: () => (++uploadCalls === 1 ? gmailError(401)() : Response.json({ id: "r-1" })),
+		});
+		// Seed cached token in KV via a normal call first.
+		await client().get("labels");
+
+		await expect(client().uploadMultipart("POST", "drafts", { message: {} }, "To: a@example.com\r\n\r\nHi")).resolves.toEqual({
+			id: "r-1",
+		});
+		expect(calls.token).toHaveLength(2);
+		expect(calls.upload).toHaveLength(2);
+	});
+
+	it("retries 429 rate limits on upload with backoff and succeeds", async () => {
+		let n = 0;
+		const calls = mockGoogle({
+			token: okToken,
+			upload: () => (++n === 1 ? gmailError(429)() : Response.json({ id: "r-1" })),
+		});
+
+		await expect(client().uploadMultipart("POST", "drafts", { message: {} }, "To: a@example.com\r\n\r\nHi")).resolves.toEqual({
+			id: "r-1",
+		});
+		expect(calls.upload).toHaveLength(2);
+		expect(sleep).toHaveBeenCalledOnce();
+		expect(sleep).toHaveBeenCalledWith(1500);
+	});
+
+	it("reports GMAIL_RATE_LIMITED after exhausting upload retries and logs no content", async () => {
+		const calls = mockGoogle({ token: okToken, upload: gmailError(429) });
+
+		const err = await errorOf(
+			client("personal", "create_draft").uploadMultipart("POST", "drafts", { message: {} }, "Subject: top-secret-body"),
+		);
+
+		expect(err.code).toBe("GMAIL_RATE_LIMITED");
+		expect(calls.upload).toHaveLength(3);
+		expect(JSON.stringify(logs)).not.toContain("top-secret-body");
 	});
 });
 

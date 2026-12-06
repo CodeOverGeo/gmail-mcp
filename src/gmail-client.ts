@@ -11,6 +11,7 @@ import { kvKeys, loadLinkedAccount } from "./token-store";
 import { GOOGLE_TOKEN_URL } from "./utils";
 
 const GMAIL_BASE = "https://gmail.googleapis.com/gmail/v1/users/me/";
+const GMAIL_UPLOAD_BASE = "https://gmail.googleapis.com/upload/gmail/v1/users/me/";
 const DRIVE_BASE = "https://www.googleapis.com/drive/v3/";
 const EXPIRY_MARGIN_MS = 60_000;
 const KV_MIN_TTL_SECONDS = 60;
@@ -66,6 +67,23 @@ function assertSafeDrivePath(path: string): void {
 	}
 }
 
+function buildMultipartRelated(metadata: unknown, rfc822: string): { contentType: string; body: string } {
+	const hex = Array.from(crypto.getRandomValues(new Uint8Array(18)), (b) => b.toString(16).padStart(2, "0")).join("");
+	const boundary = `gmail_mcp_${hex}`;
+	const body = [
+		`--${boundary}`,
+		"Content-Type: application/json; charset=UTF-8",
+		"",
+		JSON.stringify(metadata),
+		`--${boundary}`,
+		"Content-Type: message/rfc822",
+		"",
+		rfc822,
+		`--${boundary}--`,
+	].join("\r\n");
+	return { contentType: `multipart/related; boundary="${boundary}"`, body };
+}
+
 async function errorInfo(response: Response): Promise<{ reasons: string[]; status?: string }> {
 	try {
 		const body = (await response.clone().json()) as {
@@ -105,15 +123,38 @@ export class GmailClient {
 	}
 
 	get<T>(path: string, query?: Query): Promise<T> {
-		return this.request<T>("GET", path, query);
+		return this.gmailRequest<T>(GMAIL_BASE, "GET", path, query);
 	}
 
 	post<T>(path: string, body: unknown, query?: Query): Promise<T> {
-		return this.request<T>("POST", path, query, body);
+		return this.gmailRequest<T>(GMAIL_BASE, "POST", path, query, {
+			contentType: "application/json",
+			body: JSON.stringify(body),
+		});
 	}
 
 	put<T>(path: string, body: unknown, query?: Query): Promise<T> {
-		return this.request<T>("PUT", path, query, body);
+		return this.gmailRequest<T>(GMAIL_BASE, "PUT", path, query, {
+			contentType: "application/json",
+			body: JSON.stringify(body),
+		});
+	}
+
+	async uploadMultipart<T>(
+		method: "POST" | "PUT",
+		path: string,
+		metadata: unknown,
+		rfc822: string,
+		query?: Query,
+	): Promise<T> {
+		assertSafePath(path);
+		return this.gmailRequest<T>(
+			GMAIL_UPLOAD_BASE,
+			method,
+			path,
+			{ ...query, uploadType: "multipart" },
+			buildMultipartRelated(metadata, rfc822),
+		);
 	}
 
 	driveGetJson<T>(path: string, query?: Query): Promise<T> {
@@ -225,10 +266,16 @@ export class GmailClient {
 		return body.access_token;
 	}
 
-	private async request<T>(method: string, path: string, query?: Query, body?: unknown): Promise<T> {
+	private async gmailRequest<T>(
+		base: string,
+		method: string,
+		path: string,
+		query?: Query,
+		payload?: { contentType: string; body: string },
+	): Promise<T> {
 		assertSafePath(path);
 
-		const url = new URL(path, GMAIL_BASE);
+		const url = new URL(path, base);
 		for (const [name, value] of Object.entries(query ?? {})) {
 			if (value === undefined) continue;
 			for (const v of Array.isArray(value) ? value : [value]) url.searchParams.append(name, String(v));
@@ -247,9 +294,9 @@ export class GmailClient {
 					method,
 					headers: {
 						Authorization: `Bearer ${token}`,
-						...(body !== undefined ? { "Content-Type": "application/json" } : {}),
+						...(payload !== undefined ? { "Content-Type": payload.contentType } : {}),
 					},
-					body: body !== undefined ? JSON.stringify(body) : undefined,
+					body: payload?.body,
 				});
 			} catch {
 				this.record(null, started, "UPSTREAM_ERROR");

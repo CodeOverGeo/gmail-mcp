@@ -1,6 +1,11 @@
 import { env } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { fetchDriveAttachments, MAX_ATTACHMENTS, MAX_TOTAL_ATTACHMENT_BYTES } from "../src/drive";
+import {
+	fetchDriveAttachments,
+	JSON_UPLOAD_MAX_ATTACHMENT_BYTES,
+	MAX_ATTACHMENTS,
+	MAX_TOTAL_ATTACHMENT_BYTES,
+} from "../src/drive";
 import { GmailClient } from "../src/gmail-client";
 import { saveLinkedAccount } from "../src/token-store";
 import { type FakeGmail, installFakeGmail } from "./fake-gmail";
@@ -58,5 +63,21 @@ describe("fetchDriveAttachments", () => {
 		await expect(
 			fetchDriveAttachments(client, ["f1"], { initialBytes: MAX_TOTAL_ATTACHMENT_BYTES - 50 }),
 		).rejects.toMatchObject({ code: "INVALID_INPUT" });
+	});
+
+	it("allows attachments up to 15 MB total and exports a safe JSON upload threshold", async () => {
+		expect(MAX_TOTAL_ATTACHMENT_BYTES).toBe(15 * 1024 * 1024);
+		expect(JSON_UPLOAD_MAX_ATTACHMENT_BYTES).toBe(2 * 1024 * 1024);
+
+		const bytes = new Uint8Array(6 * 1024 * 1024).fill(0x25);
+		gmail.driveFiles.set("six-mb", {
+			name: "large-scan.pdf",
+			mimeType: "application/pdf",
+			bytes,
+		});
+
+		const fetched = await fetchDriveAttachments(client, ["six-mb"]);
+		expect(fetched).toHaveLength(1);
+		expect(fetched[0].bytes.byteLength).toBe(6 * 1024 * 1024);
 	});
 });
