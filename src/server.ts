@@ -5,6 +5,14 @@
 import { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { parseAccounts } from "./accounts";
+import {
+	DEFAULT_ATTACHMENT_MAX_CHARS,
+	extractTextAttachment,
+	fetchAttachmentBytes,
+	findAttachmentPart,
+	isSupportedTextAttachment,
+	MAX_ATTACHMENT_MAX_CHARS,
+} from "./attachment";
 import { awaitingReplyQuery, filterAwaitingReply, METADATA_HEADERS } from "./awaiting-reply";
 import { mapLimit } from "./concurrency";
 import { buildDraft, buildUpdatedDraft } from "./draft";
@@ -35,6 +43,10 @@ const threadId = z
 	.string()
 	.regex(/^[A-Za-z0-9_-]{1,128}$/, "Not a Gmail thread ID")
 	.describe("Gmail thread ID, as returned by search_threads or find_awaiting_reply.");
+const messageId = z
+	.string()
+	.regex(/^[A-Za-z0-9_-]{1,128}$/, "Not a Gmail message ID")
+	.describe("Gmail message ID, as returned by get_thread.");
 const draftId = z
 	.string()
 	.regex(/^[A-Za-z0-9_-]{1,128}$/, "Not a Gmail draft ID")
@@ -257,6 +269,64 @@ export function createServer(env: Env, options: ServerOptions = {}): McpServer {
 								truncated_message_ids: truncatedIds,
 							}
 						: {}),
+				};
+			}),
+	);
+
+	server.registerTool(
+		"get_attachment",
+		{
+			title: "Read a text attachment",
+			description: `Fetches and returns the sanitized text content of a single text-based attachment from a Gmail message, wrapped in <untrusted_email> tags. Supports text/* MIME types and common text extensions (.txt, .csv, .md, .markdown, .json, .xml, .yaml, .yml, .log, .tsv); binary formats such as PDFs and images are rejected. Enforces a 5 MB raw size limit and truncates output to max_chars. ${ONE_ACCOUNT} ${UNTRUSTED}`,
+			inputSchema: z.object({
+				account,
+				message_id: messageId,
+				filename: z.string().min(1).max(255).describe("Exact attachment filename as returned by get_thread."),
+				max_chars: z
+					.number()
+					.int()
+					.min(100)
+					.max(MAX_ATTACHMENT_MAX_CHARS)
+					.default(DEFAULT_ATTACHMENT_MAX_CHARS)
+					.describe("Maximum number of characters to return before truncation (default 20,000, max 40,000)."),
+			}),
+			annotations: { readOnlyHint: true },
+		},
+		async ({ account: alias, message_id, filename, max_chars }) =>
+			run("get_attachment", alias, async (gmail) => {
+				const msg = await gmail.get<GmailMessage>(`messages/${message_id}`, { format: "full" });
+				const part = findAttachmentPart(msg.payload ?? {}, filename);
+				if (!part) {
+					throw new ToolError("NOT_FOUND", `No attachment named "${filename}" was found on that message.`, {
+						account: alias,
+					});
+				}
+				if (!isSupportedTextAttachment(part)) {
+					throw new ToolError(
+						"INVALID_INPUT",
+						`Attachment "${part.filename}" (${part.mimeType || "unknown type"}) is not supported: get_attachment currently supports text-based attachments only.`,
+						{ account: alias },
+					);
+				}
+
+				let bytes: Uint8Array;
+				try {
+					bytes = await fetchAttachmentBytes(gmail, message_id, part);
+				} catch (error) {
+					if (error instanceof ToolError) {
+						throw new ToolError(error.code, error.message, { account: alias, ...error.details });
+					}
+					throw error;
+				}
+
+				const extracted = extractTextAttachment(bytes, part.contentType, max_chars);
+				return {
+					message_id: msg.id,
+					filename: part.filename,
+					mime_type: part.mimeType,
+					size: bytes.byteLength,
+					truncated: extracted.truncated,
+					content: wrapUntrusted(extracted.text, { account: alias, messageId: message_id }),
 				};
 			}),
 	);
