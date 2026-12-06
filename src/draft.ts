@@ -16,7 +16,10 @@ export type DraftInput = {
 	body: string;
 	to?: string;
 	cc?: string;
+	bcc?: string;
 	subject?: string;
+	replyAll?: boolean;
+	selfEmail?: string;
 	attachments?: DraftAttachment[];
 };
 
@@ -24,6 +27,7 @@ export type UpdateDraftInput = {
 	body?: string;
 	to?: string;
 	cc?: string;
+	bcc?: string;
 	subject?: string;
 	attachments?: DraftAttachment[];
 };
@@ -42,6 +46,138 @@ export function replySubject(original: string): string {
 /** Header values come from Claude or from other people's mail: no line breaks allowed. */
 function headerValue(value: string): string {
 	return value.replace(/[\r\n]+/g, " ").trim();
+}
+
+/**
+ * Splits a comma-separated RFC 2822 address list while respecting quoted display
+ * names, escaped characters, angle brackets, and parenthesized comments.
+ */
+export function splitAddresses(value: string): string[] {
+	const cleaned = headerValue(value);
+	if (!cleaned) return [];
+
+	const entries: string[] = [];
+	let current = "";
+	let inQuotes = false;
+	let escaped = false;
+	let angleDepth = 0;
+	let parenDepth = 0;
+
+	for (const ch of cleaned) {
+		if (escaped) {
+			current += ch;
+			escaped = false;
+			continue;
+		}
+		if (inQuotes) {
+			if (ch === "\\") escaped = true;
+			else if (ch === '"') inQuotes = false;
+			current += ch;
+			continue;
+		}
+		if (ch === '"' && parenDepth === 0) {
+			inQuotes = true;
+			current += ch;
+		} else if (ch === "(") {
+			parenDepth++;
+			current += ch;
+		} else if (ch === ")" && parenDepth > 0) {
+			parenDepth--;
+			current += ch;
+		} else if (ch === "<" && parenDepth === 0) {
+			angleDepth++;
+			current += ch;
+		} else if (ch === ">" && parenDepth === 0 && angleDepth > 0) {
+			angleDepth--;
+			current += ch;
+		} else if (ch === "," && angleDepth === 0 && parenDepth === 0) {
+			const trimmed = current.trim();
+			if (trimmed) entries.push(trimmed);
+			current = "";
+		} else {
+			current += ch;
+		}
+	}
+
+	const trimmed = current.trim();
+	if (trimmed) entries.push(trimmed);
+	return entries;
+}
+
+/** Extracts the normalized lowercase email address from one RFC 2822 address entry. */
+export function extractEmail(entry: string): string {
+	const cleaned = headerValue(entry);
+	if (!cleaned) return "";
+
+	let inQuotes = false;
+	let escaped = false;
+	let parenDepth = 0;
+	let inAngle = false;
+	let currentAngle = "";
+	let lastAngle = "";
+
+	for (const ch of cleaned) {
+		if (escaped) {
+			if (inAngle) currentAngle += ch;
+			escaped = false;
+			continue;
+		}
+		if (inQuotes) {
+			if (ch === "\\") escaped = true;
+			else if (ch === '"') inQuotes = false;
+			if (inAngle) currentAngle += ch;
+			continue;
+		}
+		if (ch === '"' && parenDepth === 0) {
+			inQuotes = true;
+			if (inAngle) currentAngle += ch;
+		} else if (ch === "(") {
+			parenDepth++;
+		} else if (ch === ")" && parenDepth > 0) {
+			parenDepth--;
+		} else if (ch === "<" && parenDepth === 0) {
+			inAngle = true;
+			currentAngle = "";
+		} else if (ch === ">" && parenDepth === 0 && inAngle) {
+			inAngle = false;
+			lastAngle = currentAngle.trim();
+		} else if (inAngle) {
+			currentAngle += ch;
+		}
+	}
+
+	return (lastAngle || cleaned).trim().toLowerCase();
+}
+
+function buildReplyAllCc(replyTo: GmailMessage, draftTo: string, explicitCc?: string, selfEmail?: string): string {
+	const selfNormalized = selfEmail ? extractEmail(selfEmail) : "";
+	const seen = new Set<string>();
+	for (const entry of splitAddresses(draftTo)) {
+		const email = extractEmail(entry);
+		if (email) seen.add(email);
+	}
+
+	const ccEntries: string[] = [];
+	for (const rawHeader of [header(replyTo, "To"), header(replyTo, "Cc")]) {
+		if (!rawHeader) continue;
+		for (const entry of splitAddresses(rawHeader)) {
+			const email = extractEmail(entry);
+			if (!email || !email.includes("@") || email === selfNormalized || seen.has(email)) continue;
+			seen.add(email);
+			ccEntries.push(entry);
+		}
+	}
+
+	if (explicitCc?.trim()) {
+		for (const entry of splitAddresses(explicitCc)) {
+			const key = extractEmail(entry) || entry.toLowerCase();
+			if (seen.has(key)) continue;
+			seen.add(key);
+			ccEntries.push(entry);
+		}
+	}
+
+	return ccEntries.join(", ");
 }
 
 function base64(bytes: Uint8Array): string {
@@ -151,11 +287,15 @@ export function buildDraft(input: DraftInput, replyTo?: GmailMessage): DraftMess
 
 	if (replyTo) {
 		const to = input.to?.trim() || header(replyTo, "Reply-To") || header(replyTo, "From") || "";
+		const cc = input.replyAll
+			? buildReplyAllCc(replyTo, to, input.cc, input.selfEmail)
+			: (input.cc?.trim() ?? "");
 		const messageId = header(replyTo, "Message-ID")?.trim();
 		const parentRefs = header(replyTo, "References") ?? header(replyTo, "In-Reply-To") ?? "";
 
 		headers.push(["To", headerValue(to)]);
-		if (input.cc?.trim()) headers.push(["Cc", headerValue(input.cc)]);
+		if (cc) headers.push(["Cc", headerValue(cc)]);
+		if (input.bcc?.trim()) headers.push(["Bcc", headerValue(input.bcc)]);
 		headers.push(["Subject", encodeHeaderText(headerValue(replySubject(header(replyTo, "Subject") ?? "")))]);
 		if (messageId) {
 			headers.push(["In-Reply-To", headerValue(messageId)]);
@@ -163,11 +303,15 @@ export function buildDraft(input: DraftInput, replyTo?: GmailMessage): DraftMess
 		}
 		threadId = replyTo.threadId;
 	} else {
+		if (input.replyAll) {
+			throw new ToolError("INVALID_INPUT", "`reply_all` can only be used with `reply_to_thread_id`.");
+		}
 		if (!input.to?.trim() || !input.subject?.trim()) {
 			throw new ToolError("INVALID_INPUT", "A new email needs both `to` and `subject`.");
 		}
 		headers.push(["To", headerValue(input.to)]);
 		if (input.cc?.trim()) headers.push(["Cc", headerValue(input.cc)]);
+		if (input.bcc?.trim()) headers.push(["Bcc", headerValue(input.bcc)]);
 		headers.push(["Subject", encodeHeaderText(headerValue(input.subject))]);
 	}
 
@@ -186,6 +330,7 @@ export function buildUpdatedDraft(
 ): DraftMessage {
 	const to = (input.to !== undefined ? input.to : header(existing, "To") ?? "").trim();
 	const cc = (input.cc !== undefined ? input.cc : header(existing, "Cc") ?? "").trim();
+	const bcc = (input.bcc !== undefined ? input.bcc : header(existing, "Bcc") ?? "").trim();
 	const subject = (input.subject !== undefined ? input.subject : header(existing, "Subject") ?? "").trim();
 	const inReplyTo = header(existing, "In-Reply-To")?.trim();
 	const references = header(existing, "References")?.trim();
@@ -203,6 +348,7 @@ export function buildUpdatedDraft(
 
 	const headers: [string, string][] = [["To", headerValue(to)]];
 	if (cc) headers.push(["Cc", headerValue(cc)]);
+	if (bcc) headers.push(["Bcc", headerValue(bcc)]);
 	if (subject) headers.push(["Subject", encodeHeaderText(headerValue(subject))]);
 	if (inReplyTo) headers.push(["In-Reply-To", headerValue(inReplyTo)]);
 	if (references) headers.push(["References", headerValue(references)]);

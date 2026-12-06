@@ -312,20 +312,28 @@ export function createServer(env: Env, options: ServerOptions = {}): McpServer {
 		"create_draft",
 		{
 			title: "Create a draft",
-			description: `Creates a Gmail draft; it never sends anything. With reply_to_thread_id, drafts a threaded reply in that thread's account (to defaults to the last message's Reply-To or From; the subject is always "Re: <original>"). Without it, drafts a new email and needs to and subject; only do this in an account the user explicitly named, never a guessed one. Plain-text body, with optional Google Drive file attachments from the same account. ${UNTRUSTED}`,
+			description: `Creates a Gmail draft; it never sends anything. With reply_to_thread_id, drafts a threaded reply in that thread's account (to defaults to the last message's Reply-To or From; the subject is always "Re: <original>"). Pass reply_all: true with reply_to_thread_id to populate Cc from the last message's To and Cc headers, excluding this account and any To recipients (explicit cc addresses are appended and deduplicated). Without reply_to_thread_id, drafts a new email and needs to and subject; only do this in an account the user explicitly named, never a guessed one. Plain-text body, with optional Bcc and Google Drive file attachments from the same account. ${UNTRUSTED}`,
 			inputSchema: z.object({
 				account,
 				body: z.string().min(1).max(100_000).describe("Plain-text message body."),
 				reply_to_thread_id: threadId.optional(),
+				reply_all: z
+					.boolean()
+					.optional()
+					.describe("When true with reply_to_thread_id, populates Cc from the last message's To and Cc headers, excluding this account and To recipients (explicit cc is appended and deduplicated)."),
 				to: z.string().max(2000).optional(),
 				cc: z.string().max(2000).optional(),
+				bcc: z.string().max(2000).optional().describe("Optional Bcc recipients."),
 				subject: z.string().max(998).optional().describe("New emails only."),
 				drive_file_ids: driveFileIds,
 			}),
 			annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
 		},
-		async ({ account: alias, body, reply_to_thread_id, to, cc, subject, drive_file_ids }) =>
+		async ({ account: alias, body, reply_to_thread_id, reply_all, to, cc, bcc, subject, drive_file_ids }) =>
 			run("create_draft", alias, async (gmail) => {
+				if (reply_all && !reply_to_thread_id) {
+					throw new ToolError("INVALID_INPUT", "`reply_all` can only be used with `reply_to_thread_id`.", { account: alias });
+				}
 				if (!reply_to_thread_id && (!to?.trim() || !subject?.trim())) {
 					throw new ToolError("INVALID_INPUT", "A new email needs both `to` and `subject`.", { account: alias });
 				}
@@ -334,7 +342,7 @@ export function createServer(env: Env, options: ServerOptions = {}): McpServer {
 				if (reply_to_thread_id) {
 					const thread = await getThread(gmail, reply_to_thread_id, {
 						format: "metadata",
-						metadataHeaders: ["From", "Reply-To", "Subject", "Message-ID", "References", "In-Reply-To"],
+						metadataHeaders: ["From", "Reply-To", "To", "Cc", "Subject", "Message-ID", "References", "In-Reply-To"],
 					});
 					replyTo = thread.messages?.at(-1);
 					if (!replyTo) {
@@ -346,7 +354,10 @@ export function createServer(env: Env, options: ServerOptions = {}): McpServer {
 				let attachments: Awaited<ReturnType<typeof fetchDriveAttachments>> = [];
 				try {
 					attachments = drive_file_ids?.length ? await fetchDriveAttachments(gmail, drive_file_ids) : [];
-					draft = buildDraft({ body, to, cc, subject, attachments }, replyTo);
+					draft = buildDraft(
+						{ body, to, cc, bcc, subject, replyAll: reply_all, selfEmail: accounts[alias], attachments },
+						replyTo,
+					);
 				} catch (error) {
 					if (error instanceof ToolError) throw new ToolError(error.code, error.message, { account: alias, ...error.details });
 					throw error;
@@ -384,12 +395,13 @@ export function createServer(env: Env, options: ServerOptions = {}): McpServer {
 				body: z.string().min(1).max(100_000).optional().describe("Replacement plain-text body. Omit to keep the existing draft body."),
 				to: z.string().max(2000).optional().describe("Replacement To header. Omit to keep the existing recipient."),
 				cc: z.string().max(2000).optional().describe("Replacement Cc header. Pass empty string to clear, or omit to keep existing."),
+				bcc: z.string().max(2000).optional().describe("Replacement Bcc header. Pass empty string to clear, or omit to keep existing."),
 				subject: z.string().max(998).optional().describe("Replacement subject. Omit to keep the existing subject."),
 				drive_file_ids: driveFileIds,
 			}),
 			annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
 		},
-		async ({ account: alias, draft_id, body, to, cc, subject, drive_file_ids }) =>
+		async ({ account: alias, draft_id, body, to, cc, bcc, subject, drive_file_ids }) =>
 			run("update_draft", alias, async (gmail) => {
 				const existing = await gmail.get<{ id: string; message?: GmailMessage }>(`drafts/${draft_id}`, { format: "full" });
 				if (!existing.message) {
@@ -406,7 +418,7 @@ export function createServer(env: Env, options: ServerOptions = {}): McpServer {
 				let attachments: Awaited<ReturnType<typeof fetchDriveAttachments>> = [];
 				try {
 					attachments = drive_file_ids?.length ? await fetchDriveAttachments(gmail, drive_file_ids) : [];
-					draft = buildUpdatedDraft({ body, to, cc, subject, attachments }, existing.message, existingBody);
+					draft = buildUpdatedDraft({ body, to, cc, bcc, subject, attachments }, existing.message, existingBody);
 				} catch (error) {
 					if (error instanceof ToolError) throw new ToolError(error.code, error.message, { account: alias, ...error.details });
 					throw error;

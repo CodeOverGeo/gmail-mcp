@@ -530,15 +530,66 @@ describe("create_draft", () => {
 		const metadata = gmail.requests.find((r) => r.path === "threads/t1")!;
 		expect(metadata.params.get("format")).toBe("metadata");
 		expect(metadata.params.getAll("metadataHeaders")).toEqual(
-			expect.arrayContaining(["From", "Reply-To", "Subject", "Message-ID", "References"]),
+			expect.arrayContaining(["From", "Reply-To", "To", "Cc", "Subject", "Message-ID", "References", "In-Reply-To"]),
 		);
 	});
 
-	it("drafts a new email when to and subject are given", async () => {
-		const result = await call("create_draft", { account: "personal", to: "a@example.com", subject: "Hello", body: "Hi" });
+	it("populates Cc for reply_all, excluding self and To, and appends explicit cc", async () => {
+		gmail.threads.set("t-group", [
+			message("t-group", {
+				id: "mg1",
+				headers: {
+					From: '"Silva, Dr." <silva@clinic.example>',
+					To: '"Personal, Alex" <ALEX.PERSONAL@example.com>, "Jones, Bob" <bob@example.com>',
+					Cc: "carol@example.com, silva@clinic.example, BOB@example.com",
+					Subject: "Team update",
+					"Message-ID": "<g1@clinic.example>",
+				},
+			}),
+		]);
+
+		const result = await call("create_draft", {
+			account: "personal",
+			reply_to_thread_id: "t-group",
+			reply_all: true,
+			cc: "carol@example.com, dave@example.com",
+			bcc: "archive@example.com",
+			body: "Thanks everyone.",
+		});
+
+		expect(result.isError).toBe(false);
+		const post = gmail.requests.find((r) => r.method === "POST" && r.path === "drafts")!;
+		const raw = fromB64url((post.body as { message: { raw: string } }).message.raw);
+		expect(raw).toContain('To: "Silva, Dr." <silva@clinic.example>\r\n');
+		expect(raw).toContain('Cc: "Jones, Bob" <bob@example.com>, carol@example.com, dave@example.com\r\n');
+		expect(raw).toContain("Bcc: archive@example.com\r\n");
+	});
+
+	it("rejects reply_all without reply_to_thread_id", async () => {
+		const result = await call("create_draft", {
+			account: "personal",
+			to: "a@example.com",
+			subject: "Hello",
+			body: "Hi",
+			reply_all: true,
+		});
+		expect(result.isError).toBe(true);
+		expect(result.data).toMatchObject({ code: "INVALID_INPUT", account: "personal" });
+		expect(gmail.requests.filter((r) => r.path === "drafts")).toHaveLength(0);
+	});
+
+	it("drafts a new email with Bcc when to and subject are given", async () => {
+		const result = await call("create_draft", {
+			account: "personal",
+			to: "a@example.com",
+			bcc: "secret@example.com",
+			subject: "Hello",
+			body: "Hi",
+		});
 		expect(result.data.draft_id).toBe("r-draft-1");
-		const draft = gmail.requests.find((r) => r.path === "drafts")!.body as { message: { threadId?: string } };
+		const draft = gmail.requests.find((r) => r.path === "drafts")!.body as { message: { raw: string; threadId?: string } };
 		expect(draft.message.threadId).toBeUndefined();
+		expect(fromB64url(draft.message.raw)).toContain("Bcc: secret@example.com\r\n");
 	});
 
 	it("requires to and subject for a new email", async () => {
@@ -696,6 +747,7 @@ describe("update_draft", () => {
 				id: "m-draft-old",
 				headers: {
 					To: "front@clinic.example",
+					Bcc: "records@clinic.example",
 					Subject: "Re: Appointment",
 					"In-Reply-To": "<abc@clinic.example>",
 					References: "<abc@clinic.example>",
@@ -728,6 +780,7 @@ describe("update_draft", () => {
 		expect(body.message.threadId).toBe("t1");
 		const raw = fromB64url(body.message.raw);
 		expect(raw).toContain("To: front@clinic.example\r\n");
+		expect(raw).toContain("Bcc: records@clinic.example\r\n");
 		expect(raw).toContain("Subject: Re: Appointment\r\n");
 		expect(raw).toContain("In-Reply-To: <abc@clinic.example>\r\n");
 		expect(raw).toContain('filename="Prescription.pdf"');
@@ -740,6 +793,7 @@ describe("update_draft", () => {
 			draft_id: "r-existing",
 			body: "Updated body.",
 			cc: "billing@clinic.example",
+			bcc: "audit@example.com",
 		});
 
 		expect(result.isError).toBe(false);
@@ -747,7 +801,21 @@ describe("update_draft", () => {
 		const put = gmail.requests.find((r) => r.method === "PUT" && r.path === "drafts/r-existing")!;
 		const raw = fromB64url((put.body as { message: { raw: string } }).message.raw);
 		expect(raw).toContain("Cc: billing@clinic.example\r\n");
+		expect(raw).toContain("Bcc: audit@example.com\r\n");
 		expect(raw).toContain(btoa("Updated body."));
+	});
+
+	it("clears Bcc when empty string is passed", async () => {
+		const result = await call("update_draft", {
+			account: "personal",
+			draft_id: "r-existing",
+			bcc: "",
+		});
+
+		expect(result.isError).toBe(false);
+		const put = gmail.requests.find((r) => r.method === "PUT" && r.path === "drafts/r-existing")!;
+		const raw = fromB64url((put.body as { message: { raw: string } }).message.raw);
+		expect(raw).not.toMatch(/\r\nBcc:/i);
 	});
 
 	it("reports a missing draft as NOT_FOUND", async () => {
