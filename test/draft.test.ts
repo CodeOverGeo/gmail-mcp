@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { buildDraft, buildUpdatedDraft, replySubject } from "../src/draft";
+import { buildDraft, buildUpdatedDraft, extractEmail, replySubject, splitAddresses } from "../src/draft";
 import { ToolError } from "../src/errors";
 import type { GmailMessage } from "../src/gmail";
 
@@ -106,6 +106,106 @@ describe("buildDraft (reply)", () => {
 		expect(headers.has("in-reply-to")).toBe(false);
 		expect(headers.has("references")).toBe(false);
 	});
+
+	it("includes Bcc on a reply draft when provided", () => {
+		const draft = buildDraft({ body: "x", bcc: "archive@example.com" }, lastMessage(parent));
+		const { headers } = parse(draft.raw);
+		expect(headers.get("bcc")).toBe("archive@example.com");
+	});
+});
+
+describe("address parsing", () => {
+	it("splits comma-separated addresses while respecting quoted display names and comments", () => {
+		const raw =
+			'"Smith, Alice" <alice@example.com>, bob@example.com, "Alice \\"Al\\", Jr." <al@example.com>, "Team <Core>" <core@example.com>, Carol (Dept, HQ) <carol@example.com>';
+		expect(splitAddresses(raw)).toEqual([
+			'"Smith, Alice" <alice@example.com>',
+			"bob@example.com",
+			'"Alice \\"Al\\", Jr." <al@example.com>',
+			'"Team <Core>" <core@example.com>',
+			"Carol (Dept, HQ) <carol@example.com>",
+		]);
+	});
+
+	it("extracts normalized lowercase emails from display-name and bare formats", () => {
+		expect(extractEmail('"Smith, Alice" <ALICE@Example.COM>')).toBe("alice@example.com");
+		expect(extractEmail('"Team <Core>" <Core@Example.COM>')).toBe("core@example.com");
+		expect(extractEmail("Bob@Example.COM")).toBe("bob@example.com");
+		expect(extractEmail("<carol@example.com>")).toBe("carol@example.com");
+	});
+});
+
+describe("buildDraft (reply_all)", () => {
+	const groupParent = {
+		From: '"Silva, Dr." <silva@clinic.example>',
+		To: '"Personal, Alex" <ALEX.PERSONAL@example.com>, "Jones, Bob" <bob@example.com>',
+		Cc: 'carol@example.com, "Bob Jones" <BOB@example.com>, silva@clinic.example',
+		Subject: "Care Plan",
+		"Message-ID": "<group1@clinic.example>",
+	};
+
+	it("populates Cc from parent To and Cc, excluding self and To, and deduplicating", () => {
+		const draft = buildDraft(
+			{ body: "Sounds good!", replyAll: true, selfEmail: "alex.personal@example.com" },
+			lastMessage(groupParent),
+		);
+		const { headers } = parse(draft.raw);
+		expect(headers.get("to")).toBe('"Silva, Dr." <silva@clinic.example>');
+		expect(headers.get("cc")).toBe('"Jones, Bob" <bob@example.com>, carol@example.com');
+	});
+
+	it("appends explicit cc addresses and deduplicates against To and derived Cc", () => {
+		const draft = buildDraft(
+			{
+				body: "Looping in Dave.",
+				replyAll: true,
+				selfEmail: "alex.personal@example.com",
+				cc: 'CAROL@example.com, silva@clinic.example, "Dave" <dave@example.com>',
+			},
+			lastMessage(groupParent),
+		);
+		const { headers } = parse(draft.raw);
+		expect(headers.get("cc")).toBe('"Jones, Bob" <bob@example.com>, carol@example.com, "Dave" <dave@example.com>');
+	});
+
+	it("excludes all addresses in an overridden multi-recipient To header", () => {
+		const draft = buildDraft(
+			{
+				body: "x",
+				replyAll: true,
+				selfEmail: "alex.personal@example.com",
+				to: "silva@clinic.example, bob@example.com",
+			},
+			lastMessage(groupParent),
+		);
+		const { headers } = parse(draft.raw);
+		expect(headers.get("to")).toBe("silva@clinic.example, bob@example.com");
+		expect(headers.get("cc")).toBe("carol@example.com");
+	});
+
+	it("omits Cc when only self and To recipients remain", () => {
+		const draft = buildDraft(
+			{ body: "x", replyAll: true, selfEmail: "alex.personal@example.com" },
+			lastMessage({
+				...parent,
+				To: "alex.personal@example.com, undisclosed-recipients:;",
+				Cc: "silva@clinic.example",
+			}),
+		);
+		const { headers } = parse(draft.raw);
+		expect(headers.has("cc")).toBe(false);
+	});
+
+	it("rejects replyAll without a parent message", () => {
+		let error: unknown;
+		try {
+			buildDraft({ body: "x", to: "a@example.com", subject: "Hi", replyAll: true });
+		} catch (e) {
+			error = e;
+		}
+		expect(error).toBeInstanceOf(ToolError);
+		expect((error as ToolError).code).toBe("INVALID_INPUT");
+	});
 });
 
 describe("buildDraft (new email)", () => {
@@ -133,10 +233,17 @@ describe("buildDraft (new email)", () => {
 		expect(body).toBe("Hello");
 	});
 
-	it("includes Cc on a new email when provided", () => {
-		const draft = buildDraft({ body: "Hello", to: "a@example.com", cc: "b@example.com", subject: "Hi" });
+	it("includes Cc and Bcc on a new email when provided", () => {
+		const draft = buildDraft({
+			body: "Hello",
+			to: "a@example.com",
+			cc: "b@example.com",
+			bcc: "c@example.com",
+			subject: "Hi",
+		});
 		const { headers } = parse(draft.raw);
 		expect(headers.get("cc")).toBe("b@example.com");
+		expect(headers.get("bcc")).toBe("c@example.com");
 	});
 });
 
@@ -168,6 +275,18 @@ describe("buildDraft (encoding)", () => {
 		const { headers } = parse(draft.raw);
 		expect(headers.has("bcc")).toBe(false);
 		expect(headers.get("subject")).toBe("Hi Bcc: evil@example.com");
+	});
+
+	it("sanitizes Bcc against header injection", () => {
+		const draft = buildDraft({
+			body: "x",
+			to: "a@example.com",
+			bcc: "b@example.com\r\nX-Injected: yes",
+			subject: "Hi",
+		});
+		const { headers } = parse(draft.raw);
+		expect(headers.has("x-injected")).toBe(false);
+		expect(headers.get("bcc")).toBe("b@example.com X-Injected: yes");
 	});
 });
 
@@ -209,6 +328,7 @@ describe("buildUpdatedDraft", () => {
 	const existingDraft = lastMessage({
 		To: "front-desk@clinic.example",
 		Cc: "nurse@clinic.example",
+		Bcc: "records@clinic.example",
 		Subject: "Re: Appointment on Friday",
 		"In-Reply-To": "<abc@clinic.example>",
 		References: "<abc@clinic.example>",
@@ -224,22 +344,35 @@ describe("buildUpdatedDraft", () => {
 		expect(draft.threadId).toBe("thread-1");
 		expect(raw).toContain("To: front-desk@clinic.example\r\n");
 		expect(raw).toContain("Cc: nurse@clinic.example\r\n");
+		expect(raw).toContain("Bcc: records@clinic.example\r\n");
 		expect(raw).toContain("Subject: Re: Appointment on Friday\r\n");
 		expect(raw).toContain("In-Reply-To: <abc@clinic.example>\r\n");
 		expect(raw).toContain("References: <abc@clinic.example>\r\n");
 		expect(raw).toContain('filename="rx.pdf"');
 	});
 
-	it("allows overriding body, recipients, subject, and clearing Cc", () => {
+	it("allows overriding body, recipients, subject, and clearing Cc and Bcc", () => {
 		const draft = buildUpdatedDraft(
-			{ body: "Updated body", to: "other@clinic.example", cc: "", subject: "Updated subject" },
+			{ body: "Updated body", to: "other@clinic.example", cc: "", bcc: "", subject: "Updated subject" },
 			existingDraft,
 			"Original body text",
 		);
 		const { headers, body } = parse(draft.raw);
 		expect(headers.get("to")).toBe("other@clinic.example");
 		expect(headers.has("cc")).toBe(false);
+		expect(headers.has("bcc")).toBe(false);
 		expect(headers.get("subject")).toBe("Updated subject");
 		expect(body).toBe("Updated body");
+	});
+
+	it("allows overriding Bcc and sanitizes line breaks", () => {
+		const draft = buildUpdatedDraft(
+			{ bcc: "audit@example.com\r\nX-Injected: bad" },
+			existingDraft,
+			"Original body text",
+		);
+		const { headers } = parse(draft.raw);
+		expect(headers.get("bcc")).toBe("audit@example.com X-Injected: bad");
+		expect(headers.has("x-injected")).toBe(false);
 	});
 });
