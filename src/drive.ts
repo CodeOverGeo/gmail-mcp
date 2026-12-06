@@ -8,7 +8,15 @@ import { ToolError } from "./errors";
 import type { GmailClient } from "./gmail-client";
 
 export const MAX_ATTACHMENTS = 10;
-export const MAX_TOTAL_ATTACHMENT_BYTES = 5 * 1024 * 1024;
+export const MAX_TOTAL_ATTACHMENT_BYTES = 15 * 1024 * 1024;
+/**
+ * Maximum total raw attachment size sent via the JSON `POST/PUT drafts` endpoint.
+ * Inside JSON, attachments are base64-encoded in MIME (~1.37x) and then the entire
+ * RFC 2822 message is base64url-encoded again (~1.33x), for ~1.825x total expansion.
+ * Capping JSON drafts at 2 MB raw (~3.65 MB JSON plus body) stays comfortably below
+ * Gmail's 5 MB JSON payload limit; larger drafts switch to `uploadType=multipart`.
+ */
+export const JSON_UPLOAD_MAX_ATTACHMENT_BYTES = 2 * 1024 * 1024;
 
 export type FetchedDriveAttachment = DraftAttachment & {
 	fileId: string;

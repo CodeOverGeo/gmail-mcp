@@ -15,10 +15,11 @@ import {
 } from "./attachment";
 import { awaitingReplyQuery, filterAwaitingReply, METADATA_HEADERS } from "./awaiting-reply";
 import { mapLimit } from "./concurrency";
-import { buildDraft, buildUpdatedDraft, type DraftAttachment } from "./draft";
+import { buildDraft, buildUpdatedDraft, type DraftAttachment, type DraftMessage } from "./draft";
 import {
 	fetchDriveAttachments,
 	type FetchDriveAttachmentsOptions,
+	JSON_UPLOAD_MAX_ATTACHMENT_BYTES,
 	MAX_ATTACHMENTS,
 	MAX_TOTAL_ATTACHMENT_BYTES,
 } from "./drive";
@@ -65,7 +66,7 @@ const driveFileIds = z
 	.max(MAX_ATTACHMENTS)
 	.optional()
 	.describe(
-		"Optional Google Drive file IDs to attach (max 10 files, 5 MB total; Google Docs/Sheets/Slides are exported as PDF). Fetched from drive_account when provided, otherwise from account.",
+		"Optional Google Drive file IDs to attach (max 10 files, 15 MB total; Google Docs/Sheets/Slides are exported as PDF). Fetched from drive_account when provided, otherwise from account.",
 	);
 const labelNames = z.array(z.string().min(1).max(225)).max(20).default([]);
 
@@ -142,6 +143,27 @@ export function createServer(env: Env, options: ServerOptions = {}): McpServer {
 
 	const getThread = (gmail: GmailClient, id: string, query: Record<string, string | string[]>) =>
 		gmail.get<GmailThread>(`threads/${id}`, query);
+
+	const saveDraft = (
+		gmail: GmailClient,
+		method: "POST" | "PUT",
+		path: string,
+		draft: DraftMessage,
+		totalAttachmentBytes: number,
+	) => {
+		if (totalAttachmentBytes > JSON_UPLOAD_MAX_ATTACHMENT_BYTES) {
+			return gmail.uploadMultipart<{ id: string; message: { id: string; threadId: string } }>(
+				method,
+				path,
+				{ message: draft.threadId ? { threadId: draft.threadId } : {} },
+				draft.rfc822,
+			);
+		}
+		const payload = { message: { raw: draft.raw, threadId: draft.threadId } };
+		return method === "POST"
+			? gmail.post<{ id: string; message: { id: string; threadId: string } }>(path, payload)
+			: gmail.put<{ id: string; message: { id: string; threadId: string } }>(path, payload);
+	};
 
 	const loadDriveAttachments = async (
 		tool: string,
@@ -568,9 +590,8 @@ export function createServer(env: Env, options: ServerOptions = {}): McpServer {
 					throw error;
 				}
 
-				const created = await gmail.post<{ id: string; message: { id: string; threadId: string } }>("drafts", {
-					message: { raw: draft.raw, threadId: draft.threadId },
-				});
+				const totalAttachmentBytes = attachments.reduce((sum, a) => sum + a.bytes.byteLength, 0);
+				const created = await saveDraft(gmail, "POST", "drafts", draft, totalAttachmentBytes);
 				return {
 					draft_id: created.id,
 					thread_id: created.message.threadId,
@@ -593,7 +614,7 @@ export function createServer(env: Env, options: ServerOptions = {}): McpServer {
 		"update_draft",
 		{
 			title: "Update a draft",
-			description: `Updates an existing Gmail draft; it never sends anything. Preserves the draft's thread linkage, reply headers, recipients, subject, body, and existing attachments unless overridden. By default (keep_existing_attachments: true), existing attachments are kept and any drive_file_ids are appended (up to 10 attachments and 5 MB total). Pass keep_existing_attachments: false to replace existing attachments with drive_file_ids (or clear them if drive_file_ids is omitted). Drive files are fetched from account by default; only set drive_account when the user explicitly asks to attach a file from a different linked account's Google Drive. ${ONE_ACCOUNT} ${UNTRUSTED}`,
+			description: `Updates an existing Gmail draft; it never sends anything. Preserves the draft's thread linkage, reply headers, recipients, subject, body, and existing attachments unless overridden. By default (keep_existing_attachments: true), existing attachments are kept and any drive_file_ids are appended (up to 10 attachments and 15 MB total). Pass keep_existing_attachments: false to replace existing attachments with drive_file_ids (or clear them if drive_file_ids is omitted). Drive files are fetched from account by default; only set drive_account when the user explicitly asks to attach a file from a different linked account's Google Drive. ${ONE_ACCOUNT} ${UNTRUSTED}`,
 			inputSchema: z.object({
 				account,
 				draft_id: draftId,
@@ -687,9 +708,8 @@ export function createServer(env: Env, options: ServerOptions = {}): McpServer {
 					throw error;
 				}
 
-				const updated = await gmail.put<{ id: string; message: { id: string; threadId: string } }>(`drafts/${draft_id}`, {
-					message: { raw: draft.raw, threadId: draft.threadId },
-				});
+				const totalAttachmentBytes = attachments.reduce((sum, a) => sum + a.bytes.byteLength, 0);
+				const updated = await saveDraft(gmail, "PUT", `drafts/${draft_id}`, draft, totalAttachmentBytes);
 				return {
 					draft_id: updated.id,
 					thread_id: updated.message.threadId,

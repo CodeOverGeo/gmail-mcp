@@ -2,7 +2,7 @@ import { env } from "cloudflare:test";
 import { Client } from "@modelcontextprotocol/client";
 import { InMemoryTransport } from "@modelcontextprotocol/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { MAX_TOTAL_ATTACHMENT_BYTES } from "../src/drive";
+import { JSON_UPLOAD_MAX_ATTACHMENT_BYTES, MAX_TOTAL_ATTACHMENT_BYTES } from "../src/drive";
 import { createServer } from "../src/server";
 import { saveLinkedAccount } from "../src/token-store";
 import { b64url, b64urlBytes, type FakeGmail, fromB64url, installFakeGmail, message } from "./fake-gmail";
@@ -933,7 +933,7 @@ describe("create_draft", () => {
 			name: "scan.pdf",
 			mimeType: "application/pdf",
 			bytes: new Uint8Array([1]),
-			size: String(6 * 1024 * 1024),
+			size: String(MAX_TOTAL_ATTACHMENT_BYTES + 1),
 		});
 		const bigResult = await call("create_draft", {
 			account: "personal",
@@ -944,6 +944,95 @@ describe("create_draft", () => {
 		expect(bigResult.isError).toBe(true);
 		expect(bigResult.data).toMatchObject({ code: "INVALID_INPUT", account: "personal" });
 		expect(gmail.requests.filter((r) => r.path === "drafts")).toHaveLength(0);
+		expect(gmail.uploadRequests).toHaveLength(0);
+	});
+
+	it("keeps small attachments at or below JSON_UPLOAD_MAX_ATTACHMENT_BYTES on the JSON drafts endpoint", async () => {
+		const bytes = new Uint8Array(1024).fill(0x41);
+		gmail.driveFiles.set("small-1", { name: "small.bin", mimeType: "application/octet-stream", bytes });
+
+		const result = await call("create_draft", {
+			account: "personal",
+			reply_to_thread_id: "t1",
+			body: "Small attachment.",
+			drive_file_ids: ["small-1"],
+		});
+
+		expect(result.isError).toBe(false);
+		expect(gmail.requests.filter((r) => r.method === "POST" && r.path === "drafts")).toHaveLength(1);
+		expect(gmail.uploadRequests).toHaveLength(0);
+	});
+
+	it("uses multipart upload for large reply drafts exceeding JSON_UPLOAD_MAX_ATTACHMENT_BYTES", async () => {
+		const size = JSON_UPLOAD_MAX_ATTACHMENT_BYTES + 1024;
+		const pdfBytes = new Uint8Array(size).fill(0x25);
+		gmail.driveFiles.set("large-pdf", {
+			name: "MRI Scan",
+			mimeType: "application/pdf",
+			bytes: pdfBytes,
+		});
+
+		const result = await call("create_draft", {
+			account: "personal",
+			reply_to_thread_id: "t1",
+			body: "Attached is the large scan.",
+			drive_file_ids: ["large-pdf"],
+		});
+
+		expect(result.isError).toBe(false);
+		expect(result.data).toEqual({
+			draft_id: "r-draft-1",
+			thread_id: "t1",
+			gmail_url: "https://mail.google.com/mail/u/alex.personal@example.com/#drafts?compose=m-draft-1",
+			attachments: [{ file_id: "large-pdf", filename: "MRI Scan.pdf", mime_type: "application/pdf", size }],
+		});
+		expect(gmail.requests.filter((r) => r.method === "POST" && r.path === "drafts")).toHaveLength(0);
+		expect(gmail.uploadRequests).toHaveLength(1);
+		const upload = gmail.uploadRequests[0];
+		expect(upload.method).toBe("POST");
+		expect(upload.path).toBe("drafts");
+		expect(upload.params.get("uploadType")).toBe("multipart");
+		expect(upload.contentType).toMatch(/^multipart\/related; boundary="/);
+		expect(upload.metadata).toEqual({ message: { threadId: "t1" } });
+		expect(upload.rfc822).toContain("To: front@clinic.example\r\n");
+		expect(upload.rfc822).toContain("Subject: Re: Appointment\r\n");
+		expect(upload.rfc822).toContain('filename="MRI Scan.pdf"');
+	});
+
+	it("uses multipart upload for large standalone drafts without threadId in metadata", async () => {
+		const size = JSON_UPLOAD_MAX_ATTACHMENT_BYTES + 512;
+		const pdfBytes = new Uint8Array(size).fill(0x25);
+		gmail.driveFiles.set("large-standalone", {
+			name: "Portfolio.pdf",
+			mimeType: "application/pdf",
+			bytes: pdfBytes,
+		});
+
+		const result = await call("create_draft", {
+			account: "personal",
+			to: "alice@example.com",
+			subject: "Portfolio",
+			body: "Here is the file.",
+			drive_file_ids: ["large-standalone"],
+		});
+
+		expect(result.isError).toBe(false);
+		expect(result.data.thread_id).toBe("t-new");
+		expect(gmail.requests.filter((r) => r.method === "POST" && r.path === "drafts")).toHaveLength(0);
+		expect(gmail.uploadRequests).toHaveLength(1);
+		expect(gmail.uploadRequests[0].metadata).toEqual({ message: {} });
+		expect(gmail.uploadRequests[0].rfc822).toContain("To: alice@example.com\r\n");
+		expect(gmail.uploadRequests[0].rfc822).toContain("Subject: Portfolio\r\n");
+		expect(gmail.uploadRequests[0].rfc822).toContain('filename="Portfolio.pdf"');
+	});
+
+	it("documents the 15 MB total attachment limit on drive_file_ids", async () => {
+		const { tools } = await client.listTools();
+		const createTool = tools.find((t) => t.name === "create_draft")!;
+		const schema = createTool.inputSchema as { properties: Record<string, { description?: string }> };
+		expect(schema.properties.drive_file_ids.description).toMatch(/15 MB/);
+		const updateTool = tools.find((t) => t.name === "update_draft")!;
+		expect(updateTool.description).toMatch(/15 MB/);
 	});
 
 	it("returns ACCOUNT_NEEDS_RELINK on missing Drive scope without breaking normal Gmail calls", async () => {
@@ -1310,6 +1399,7 @@ describe("update_draft", () => {
 		expect(result.isError).toBe(true);
 		expect(result.data).toMatchObject({ code: "INVALID_INPUT", account: "professional" });
 		expect(gmail.requests.filter((r) => r.method === "PUT")).toHaveLength(0);
+		expect(gmail.uploadRequests).toHaveLength(0);
 	});
 
 	it("rejects an invalid drive_account at schema validation", async () => {
@@ -1591,6 +1681,75 @@ describe("update_draft", () => {
 		expect(result.isError).toBe(true);
 		expect(result.data).toMatchObject({ code: "INVALID_INPUT", account: "professional" });
 		expect(gmail.requests.filter((r) => r.method === "PUT")).toHaveLength(0);
+		expect(gmail.uploadRequests).toHaveLength(0);
+	});
+
+	it("uses multipart upload on update_draft when combined existing + Drive attachments exceed JSON threshold", async () => {
+		const half = Math.floor(JSON_UPLOAD_MAX_ATTACHMENT_BYTES / 2) + 512;
+		const existingBytes = new Uint8Array(half).fill(0x25);
+		const driveBytes = new Uint8Array(half).fill(0x42);
+		gmail.attachments.set("m-draft-att/att-existing", { data: b64urlBytes(existingBytes), size: half });
+		gmail.drafts.set(
+			"r-combo",
+			message("t1", {
+				id: "m-draft-att",
+				headers: { To: "front@clinic.example", Subject: "Re: Appointment" },
+				text: "Existing body.",
+				attachments: [{ filename: "existing.pdf", mimeType: "application/pdf", size: half, attachmentId: "att-existing" }],
+			}),
+		);
+		gmail.driveFiles.set("extra-1", { name: "Extra.pdf", mimeType: "application/pdf", bytes: driveBytes });
+
+		const result = await call("update_draft", {
+			account: "personal",
+			draft_id: "r-combo",
+			drive_file_ids: ["extra-1"],
+		});
+
+		expect(result.isError).toBe(false);
+		expect(result.data.attachments).toEqual([
+			{ filename: "existing.pdf", mime_type: "application/pdf", size: half },
+			{ file_id: "extra-1", filename: "Extra.pdf", mime_type: "application/pdf", size: half },
+		]);
+		expect(gmail.requests.filter((r) => r.method === "PUT")).toHaveLength(0);
+		expect(gmail.uploadRequests).toHaveLength(1);
+		const upload = gmail.uploadRequests[0];
+		expect(upload.method).toBe("PUT");
+		expect(upload.path).toBe("drafts/r-combo");
+		expect(upload.params.get("uploadType")).toBe("multipart");
+		expect(upload.metadata).toEqual({ message: { threadId: "t1" } });
+		expect(upload.rfc822).toContain('filename="existing.pdf"');
+		expect(upload.rfc822).toContain('filename="Extra.pdf"');
+	});
+
+	it("preserves existing attachments larger than 5 MB up to the 15 MB draft limit via multipart upload", async () => {
+		const sixMb = 6 * 1024 * 1024;
+		const existingBytes = new Uint8Array(sixMb).fill(0x25);
+		gmail.attachments.set("m-draft-6m/att-6m", { data: b64urlBytes(existingBytes), size: sixMb });
+		gmail.drafts.set(
+			"r-6m",
+			message("t1", {
+				id: "m-draft-6m",
+				headers: { To: "front@clinic.example", Subject: "Re: Large scan" },
+				text: "Original body.",
+				attachments: [{ filename: "scan.pdf", mimeType: "application/pdf", size: sixMb, attachmentId: "att-6m" }],
+			}),
+		);
+
+		const result = await call("update_draft", {
+			account: "personal",
+			draft_id: "r-6m",
+			body: "Updated body.",
+		});
+
+		expect(result.isError).toBe(false);
+		expect(result.data.attachments).toEqual([{ filename: "scan.pdf", mime_type: "application/pdf", size: sixMb }]);
+		expect(gmail.requests.filter((r) => r.method === "PUT")).toHaveLength(0);
+		expect(gmail.uploadRequests).toHaveLength(1);
+		expect(gmail.uploadRequests[0].method).toBe("PUT");
+		expect(gmail.uploadRequests[0].path).toBe("drafts/r-6m");
+		expect(gmail.uploadRequests[0].rfc822).toContain('filename="scan.pdf"');
+		expect(gmail.uploadRequests[0].rfc822).toContain(btoa("Updated body."));
 	});
 
 	it("rejects existing draft attachments whose combined size exceeds MAX_TOTAL_ATTACHMENT_BYTES with account attribution", async () => {

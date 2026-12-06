@@ -322,6 +322,20 @@ describe("buildDraft (attachments)", () => {
 		expect(raw).not.toMatch(/\r\nBcc:/i);
 		expect(raw).toContain("Content-Type: application/octet-stream;");
 	});
+
+	it("exposes raw RFC 2822 content on rfc822 matching decoded raw", () => {
+		const draft = buildDraft(
+			{
+				body: "Attached.",
+				attachments: [{ filename: "doc.pdf", mimeType: "application/pdf", bytes: new Uint8Array([0x25, 0x50, 0x44, 0x46]) }],
+			},
+			lastMessage(parent),
+		);
+		expect(draft.rfc822).toContain("To: Dr. Silva <silva@clinic.example>\r\n");
+		expect(draft.rfc822).toContain('filename="doc.pdf"');
+		expect(draft.rfc822).toContain("JVBERg==");
+		expect(atob(draft.raw.replace(/-/g, "+").replace(/_/g, "/"))).toBe(draft.rfc822);
+	});
 });
 
 describe("buildUpdatedDraft", () => {
