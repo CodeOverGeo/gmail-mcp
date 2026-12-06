@@ -52,17 +52,31 @@ export function normalizeFilename(name: string, mimeType: string): string {
 	return cleaned;
 }
 
+export type FetchDriveAttachmentsOptions = {
+	initialCount?: number;
+	initialBytes?: number;
+};
+
 export async function fetchDriveAttachments(
 	gmail: GmailClient,
 	fileIds: string[],
+	options: FetchDriveAttachmentsOptions = {},
 ): Promise<FetchedDriveAttachment[]> {
 	if (fileIds.length === 0) return [];
-	if (fileIds.length > MAX_ATTACHMENTS) {
+	const initialCount = options.initialCount ?? 0;
+	const initialBytes = options.initialBytes ?? 0;
+	if (initialCount + fileIds.length > MAX_ATTACHMENTS) {
 		throw new ToolError("INVALID_INPUT", `At most ${MAX_ATTACHMENTS} attachments are allowed per draft.`);
+	}
+	if (initialBytes > MAX_TOTAL_ATTACHMENT_BYTES) {
+		throw new ToolError(
+			"INVALID_INPUT",
+			`Total attachment size exceeds the ${Math.floor(MAX_TOTAL_ATTACHMENT_BYTES / (1024 * 1024))} MB limit.`,
+		);
 	}
 
 	const attachments: FetchedDriveAttachment[] = [];
-	let totalBytes = 0;
+	let totalBytes = initialBytes;
 
 	for (const fileId of fileIds) {
 		const meta = await gmail.driveGetJson<DriveFileMetadata>(`files/${fileId}`, {
